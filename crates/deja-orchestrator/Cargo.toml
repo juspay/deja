@@ -63,7 +63,7 @@ deja-context = { path = "../deja-context" }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
-rsa = "0.9"
+rsa = "0.10"
 
 [[bin]]
 name = "deja-orchestrator"
