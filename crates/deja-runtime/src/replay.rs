@@ -3780,7 +3780,15 @@ impl DejaHook for LookupTableHook {
         // / occurrence counters advance EXACTLY ONCE, identically — but the
         // observation is held back rather than emitted, so the seam can stamp
         // what it actually did before it goes out.
-        let resolution = self.resolve(&query, ArgFreeFallback::Serve);
+        //
+        // An automatic replace boundary is never served another call's result:
+        // when its arguments differ from every recorded call, it runs its body.
+        let fallback = if query.boundary == crate::auto::BOUNDARY {
+            ArgFreeFallback::Skip
+        } else {
+            ArgFreeFallback::Serve
+        };
+        let resolution = self.resolve(&query, fallback);
         let recorded = resolution.recorded_result();
         let observed = resolution.into_observed_call(
             &query,

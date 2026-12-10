@@ -17,7 +17,7 @@
 //! runtime through [`__private`].
 
 pub use deja_derive::recordable;
-pub use deja_derive::{boundary, http, id, instrument, redis, time};
+pub use deja_derive::{auto, boundary, http, id, instrument, redis, time};
 
 /// Re-export the per-request recording sampling gate. The host (e.g. Hyperswitch)
 /// resolves *whether* to record from Superposition at ingress and pushes the
@@ -1195,6 +1195,195 @@ pub mod http {
             "captured": false,
             "reason": reason,
         })
+    }
+}
+
+/// The automatic replace boundary (`#[deja::auto]`): what the attribute's expansion calls.
+///
+/// The host says how a value is captured and rebuilt by naming a [`Host`](auto::Host) in the
+/// attribute. Which functions carry the attribute is the host's rule; nothing here knows it.
+pub mod auto {
+    use std::marker::PhantomData;
+
+    pub use deja_runtime::auto::{
+        busy, dispatch_auto, dispatch_auto_async, rebuilding, Capturing, BOUNDARY,
+    };
+    use serde::{de::DeserializeOwned, Serialize};
+    /// For the attribute's expansion, so a crate with marked functions need not depend on it.
+    #[doc(hidden)]
+    pub use serde_json;
+    use serde_json::Value;
+
+    /// How the host captures and rebuilds the values of its marked functions.
+    pub trait Host {
+        /// `value` as a recording holds it.
+        fn capture<T: Serialize>(value: &T) -> Value;
+
+        /// The value a recording holds as `recorded`, or `None` when it does not rebuild.
+        fn rebuild<T: DeserializeOwned>(recorded: Value) -> Option<T>;
+
+        /// One argument as a recording holds it. The host may note in `given` what the
+        /// argument holds that is protected, for [`Host::capture_result`].
+        fn capture_arg<T: Serialize>(value: &T, _given: &mut Vec<Value>) -> Value {
+            Self::capture(value)
+        }
+
+        /// A result as a recording holds it. `given` is what the host noted about the call's
+        /// arguments: a result can hand back, as plain data, something it was given protected.
+        fn capture_result<T: Serialize>(value: &T, _given: &[Value]) -> Value {
+            Self::capture(value)
+        }
+
+        /// For a function that makes a protected value out of plain input: `args` hold that
+        /// input in the clear. `result` is what the function made of it, or `None` when it
+        /// made nothing that can be captured. Replaces in `args` what must not be recorded.
+        fn conceal_input<T: Serialize>(args: &mut Value, result: Option<&T>);
+    }
+
+    /// One argument of a marked call.
+    pub struct Arg<'a, H, T>(pub &'a T, pub PhantomData<H>);
+
+    impl<'a, H, T> Arg<'a, H, T> {
+        pub fn new(value: &'a T) -> Self {
+            Self(value, PhantomData)
+        }
+    }
+
+    /// An argument that serializes is captured by the host.
+    pub trait ArgBySerde {
+        fn deja_auto_arg(&self, given: &mut Vec<Value>) -> Value;
+    }
+
+    impl<H: Host, T: Serialize> ArgBySerde for &Arg<'_, H, T> {
+        fn deja_auto_arg(&self, given: &mut Vec<Value>) -> Value {
+            H::capture_arg(self.0, given)
+        }
+    }
+
+    /// Any other argument is recorded as its type. Its `Debug` form is never used: a masked
+    /// value prints differently for a value and for its stand-in.
+    pub trait ArgByType {
+        fn deja_auto_arg(&self, given: &mut Vec<Value>) -> Value;
+    }
+
+    impl<H, T> ArgByType for Arg<'_, H, T> {
+        fn deja_auto_arg(&self, _given: &mut Vec<Value>) -> Value {
+            serde_json::json!({ "deja_type": std::any::type_name::<T>() })
+        }
+    }
+
+    /// The result type of a marked function.
+    pub struct Out<H, T>(PhantomData<(H, fn() -> T)>);
+
+    impl<H, T> Out<H, T> {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    /// A result that serializes and deserializes is rebuilt whole.
+    pub trait OutWhole<T> {
+        fn deja_auto_capture(
+            &self,
+            out: &T,
+            args: &mut Value,
+            makes: bool,
+            given: &[Value],
+        ) -> Option<Value>;
+        fn deja_auto_rebuild(&self, recorded: Value) -> Option<T>;
+    }
+
+    impl<H: Host, T: Serialize + DeserializeOwned> OutWhole<T> for &&Out<H, T> {
+        fn deja_auto_capture(
+            &self,
+            out: &T,
+            args: &mut Value,
+            makes: bool,
+            given: &[Value],
+        ) -> Option<Value> {
+            if makes {
+                H::conceal_input(args, Some(out));
+            }
+            Some(serde_json::json!({ "v": H::capture_result(out, given) }))
+        }
+
+        fn deja_auto_rebuild(&self, mut recorded: Value) -> Option<T> {
+            H::rebuild(recorded.get_mut("v")?.take())
+        }
+    }
+
+    /// A `Result` whose `Ok` value serializes and deserializes is rebuilt when it was `Ok`.
+    /// A recorded `Err` is not rebuilt: the function runs.
+    pub trait OutOk<T, E> {
+        fn deja_auto_capture(
+            &self,
+            out: &Result<T, E>,
+            args: &mut Value,
+            makes: bool,
+            given: &[Value],
+        ) -> Option<Value>;
+        fn deja_auto_rebuild(&self, recorded: Value) -> Option<Result<T, E>>;
+    }
+
+    impl<H: Host, T: Serialize + DeserializeOwned, E> OutOk<T, E> for &Out<H, Result<T, E>> {
+        fn deja_auto_capture(
+            &self,
+            out: &Result<T, E>,
+            args: &mut Value,
+            makes: bool,
+            given: &[Value],
+        ) -> Option<Value> {
+            match out {
+                Ok(value) => {
+                    if makes {
+                        H::conceal_input(args, Some(value));
+                    }
+                    Some(serde_json::json!({ "ok": H::capture_result(value, given) }))
+                }
+                Err(_) => {
+                    if makes {
+                        H::conceal_input::<()>(args, None);
+                    }
+                    None
+                }
+            }
+        }
+
+        fn deja_auto_rebuild(&self, mut recorded: Value) -> Option<Result<T, E>> {
+            H::rebuild(recorded.get_mut("ok")?.take()).map(Ok)
+        }
+    }
+
+    /// Any other result cannot be rebuilt: the function runs on replay.
+    pub trait OutNever<T> {
+        fn deja_auto_capture(
+            &self,
+            out: &T,
+            args: &mut Value,
+            makes: bool,
+            given: &[Value],
+        ) -> Option<Value>;
+        fn deja_auto_rebuild(&self, recorded: Value) -> Option<T>;
+    }
+
+    impl<H: Host, T> OutNever<T> for Out<H, T> {
+        fn deja_auto_capture(
+            &self,
+            _out: &T,
+            args: &mut Value,
+            makes: bool,
+            _given: &[Value],
+        ) -> Option<Value> {
+            if makes {
+                H::conceal_input::<()>(args, None);
+            }
+            None
+        }
+
+        fn deja_auto_rebuild(&self, _recorded: Value) -> Option<T> {
+            None
+        }
     }
 }
 

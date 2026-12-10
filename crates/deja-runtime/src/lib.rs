@@ -39,6 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+pub mod auto;
 pub mod canonical;
 pub mod correlation_layer;
 pub mod graph;
@@ -1230,6 +1231,10 @@ pub enum SubstituteOutcome {
     /// observation said `resolved: true` and the seam then panicked, so the
     /// ledger showed a cleanly-served call for a request that died.
     Stopped,
+    /// An automatic replace boundary ([`auto`]) ran its body: the recording has no
+    /// row for the call, the recorded result does not rebuild, or the call crossed
+    /// an effect boundary when it was recorded. The request continued.
+    Ran,
 }
 
 // ---------------------------------------------------------------------------
@@ -2626,7 +2631,8 @@ impl EventBuilder {
             end_timestamp_ns: Some(end_ns),
         };
 
-        hook.record(event);
+        // Written now, or held for the marked call it happened below.
+        crate::auto::record(hook, event);
     }
 }
 
@@ -4249,7 +4255,10 @@ where
     // component), so the cold path pays and the hot path does not.
     let miss;
     let rebuilt = match recorded {
-        Some(value) => reconstruct(ReconstructInput::Hit(value)),
+        Some(value) => {
+            let _rebuilding = crate::auto::Rebuilding::enter();
+            reconstruct(ReconstructInput::Hit(value))
+        }
         None => {
             miss = SubstituteMiss::new(
                 spec.boundary,
@@ -4525,7 +4534,11 @@ where
     let Ok(as_read) = serde_json::from_slice::<serde_json::Value>(text.bytes()) else {
         return Fidelity::Opaque;
     };
-    match reconstruct(ReconstructInput::Hit(as_read)) {
+    let rebuilt = {
+        let _rebuilding = crate::auto::Rebuilding::enter();
+        reconstruct(ReconstructInput::Hit(as_read))
+    };
+    match rebuilt {
         Reconstructed::Value(rebuilt) => match compare(out, &rebuilt) {
             round_trip::Comparison::Same => Fidelity::Lossless,
             round_trip::Comparison::Different => Fidelity::Lossy,
@@ -4654,7 +4667,11 @@ where
     let Some(neutral) = neutral else {
         return Err(token);
     };
-    match reconstruct(ReconstructInput::Hit(recorded.clone())) {
+    let rebuilt = {
+        let _rebuilding = crate::auto::Rebuilding::enter();
+        reconstruct(ReconstructInput::Hit(recorded.clone()))
+    };
+    match rebuilt {
         Reconstructed::Value(value) if neutral(&value) => {
             emit(token.served(), recorded);
             Ok(value)

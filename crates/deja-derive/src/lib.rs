@@ -1,6 +1,7 @@
 use proc_macro::TokenStream;
 use syn::{parse_macro_input, ItemFn, ItemTrait};
 
+mod auto;
 mod boundary;
 mod instrument;
 mod recordable;
@@ -163,6 +164,14 @@ pub fn instrument(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as instrument::InstrumentArgs);
     let func = parse_macro_input!(item as ItemFn);
     instrument::generate(args, func).into()
+}
+
+/// The automatic replace boundary. See `deja::auto`.
+#[proc_macro_attribute]
+pub fn auto(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as auto::AutoArgs);
+    let func = parse_macro_input!(item as ItemFn);
+    auto::generate(args, func).into()
 }
 
 #[proc_macro_attribute]

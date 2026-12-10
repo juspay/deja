@@ -125,6 +125,9 @@ fn is_nonblocking_boundary(boundary: &str, role: Option<&str>) -> bool {
     tier_for(boundary) == Tier::Pure
         || role == Some(deja::ROLE_INGRESS)
         || boundary == "http_incoming"
+        // An automatic replace boundary is a computation, not an effect: a call the
+        // candidate adds or drops shows in the effects and the response it leads to.
+        || boundary == deja::auto::BOUNDARY
 }
 
 /// Whether a call the candidate made, and that missed, is excused as no
@@ -152,8 +155,10 @@ fn is_nonblocking_boundary(boundary: &str, role: Option<&str>) -> bool {
 /// resolved". It now reaches the absorbed-miss arm instead, which counts it,
 /// names its site, and makes the run inconclusive rather than clean.
 pub(crate) fn observed_miss_is_excused(call: &ObservedCall) -> bool {
-    call.outcome == deja::SubstituteOutcome::Substituted
-        && is_nonblocking_boundary(&call.boundary, call.role.as_deref())
+    matches!(
+        call.outcome,
+        deja::SubstituteOutcome::Substituted | deja::SubstituteOutcome::Ran
+    ) && is_nonblocking_boundary(&call.boundary, call.role.as_deref())
 }
 
 /// Whether replay is *incapable* of producing a counterpart for this boundary,
