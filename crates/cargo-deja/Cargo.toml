@@ -1,0 +1,21 @@
+[package]
+name = "cargo-deja"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "cargo deja: report, explain, check and attach the replace boundaries picked by deja-rule"
+
+[[bin]]
+name = "cargo-deja"
+path = "src/main.rs"
+
+[dependencies]
+deja-rule = { path = "../deja-rule" }
+quote = "1"
+serde_json = "1.0"
+syn = { version = "2", features = ["full", "visit"] }
+
+[lints]
+workspace = true

@@ -12,6 +12,8 @@ members = [
     "crates/deja-kernel",
     "crates/deja-orchestrator",
     "crates/deja-store",
+    "crates/deja-rule",
+    "crates/cargo-deja",
 ]
 resolver = "2"
 

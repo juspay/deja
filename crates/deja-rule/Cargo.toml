@@ -1,0 +1,18 @@
+[package]
+name = "deja-rule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The replace-boundary rule: which functions of a workspace use a secret, decided from source and a config"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1.0", features = ["derive"] }
+syn = { version = "2", features = ["full", "visit"] }
+toml = "0.8"
+
+[lints]
+workspace = true

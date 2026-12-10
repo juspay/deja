@@ -283,6 +283,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-deja"
+version = "0.1.0"
+dependencies = [
+ "deja-rule",
+ "quote",
+ "serde_json",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -718,6 +728,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+]
+
+[[package]]
+name = "deja-rule"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 2.0.117",
+ "toml 0.8.23",
 ]
 
 [[package]]
