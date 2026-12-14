@@ -1703,13 +1703,7 @@ fn sql_statement(sql: &str) -> &str {
     }
 }
 
-/// A SELECT whose projection is a plain list of columns, with that list
-/// elided: `SELECT … FROM <rest>`. Diesel selects every column of the table,
-/// so a migration that adds one changes the projection of every read of that
-/// table without changing which rows the read asks for. The rows are named by
-/// FROM, WHERE and ORDER BY, and those stay identity. A projection that is not
-/// a plain column list (an aggregate, an expression, DISTINCT) stays identity
-/// too, as does every non-SELECT statement.
+/// Elides a SELECT's plain column list, so an added column keeps a read paired.
 fn select_shape(statement: &str) -> String {
     let elided = statement.strip_prefix("SELECT ").and_then(|rest| {
         let (projection, from) = rest.split_once(" FROM ")?;
@@ -3307,7 +3301,7 @@ fn canonicalize_bind_ordinals(statement: &str) -> Option<String> {
 /// divergence the existing schema-default classifier already confirmed was
 /// environment-derived. That assignment is removed by
 /// [`schema_normalized_update_shape`]; every unproven column remains identity.
-/// A SELECT's plain column list is not identity either (see [`select_shape`]).
+/// A SELECT's plain column list is not identity ([`select_shape`]).
 /// A boundary with no SQL falls back to the structural skeleton of its args.
 fn pairing_shape(
     args: &serde_json::Value,
@@ -15231,10 +15225,7 @@ mod tests {
         );
     }
 
-    /// A migration that adds a column changes the projection of every read of
-    /// the table. The read still asks for the same rows, so it must keep its
-    /// recorded twin and score as one call, not as an omission plus a novel
-    /// call (hyperswitch PR 15648: merchant_connector_account + webhook_token).
+    /// An added column keeps a read paired; a different WHERE or aggregate does not.
     #[test]
     fn select_pairs_across_an_added_column_but_not_across_its_rows() {
         let provenance = CorrelationColumnProvenance::default();
@@ -15331,10 +15322,7 @@ mod tests {
 
     #[test]
     fn select_with_an_added_column_pairs_into_one_call() {
-        // A migration added a column, so the candidate's read SELECTs one more
-        // column than the recording: its args miss the baseline. It reads the
-        // same rows at the same call site, so it must pair with its recorded
-        // twin instead of splitting into an Omitted plus a Novel.
+        // An added column misses the baseline but must still pair as one call.
         let tail = " FROM \"merchant_connector_account\" WHERE (((\"merchant_connector_account\".\"merchant_id\" = $1) \
                     AND (\"merchant_connector_account\".\"profile_id\" = $2)) \
                     AND (\"merchant_connector_account\".\"merchant_connector_id\" IS NOT NULL)) \
@@ -15375,8 +15363,7 @@ mod tests {
         let card = detect(&artifacts);
         assert_eq!(card.summary.novel_calls, 0, "not a Novel");
         assert_eq!(card.summary.omitted_calls, 0, "not an Omitted");
-        // One call whose result gained a column: still a divergence to review,
-        // now as one row that shows both sides.
+        // Still a divergence, now as one row.
         assert_eq!(card.summary.value_divergences, 1, "one value divergence");
         assert_eq!(card.per_boundary["db"].kinds.get("ValueDiverged"), Some(&1));
     }
