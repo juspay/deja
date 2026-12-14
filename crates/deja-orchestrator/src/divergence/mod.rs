@@ -1703,6 +1703,32 @@ fn sql_statement(sql: &str) -> &str {
     }
 }
 
+/// A SELECT whose projection is a plain list of columns, with that list
+/// elided: `SELECT … FROM <rest>`. Diesel selects every column of the table,
+/// so a migration that adds one changes the projection of every read of that
+/// table without changing which rows the read asks for. The rows are named by
+/// FROM, WHERE and ORDER BY, and those stay identity. A projection that is not
+/// a plain column list (an aggregate, an expression, DISTINCT) stays identity
+/// too, as does every non-SELECT statement.
+fn select_shape(statement: &str) -> String {
+    let elided = statement.strip_prefix("SELECT ").and_then(|rest| {
+        let (projection, from) = rest.split_once(" FROM ")?;
+        let plain_column = |column: &str| {
+            column.split('.').all(|part| {
+                part.len() > 2
+                    && part.starts_with('"')
+                    && part.ends_with('"')
+                    && !part[1..part.len() - 1].contains(['"', ' ', '(', ')'])
+            })
+        };
+        projection
+            .split(", ")
+            .all(plain_column)
+            .then(|| format!("SELECT … FROM {from}"))
+    });
+    elided.unwrap_or_else(|| statement.to_owned())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteKind {
     Insert,
@@ -3281,6 +3307,7 @@ fn canonicalize_bind_ordinals(statement: &str) -> Option<String> {
 /// divergence the existing schema-default classifier already confirmed was
 /// environment-derived. That assignment is removed by
 /// [`schema_normalized_update_shape`]; every unproven column remains identity.
+/// A SELECT's plain column list is not identity either (see [`select_shape`]).
 /// A boundary with no SQL falls back to the structural skeleton of its args.
 fn pairing_shape(
     args: &serde_json::Value,
@@ -3301,7 +3328,7 @@ fn pairing_shape(
     match args.get("sql").and_then(serde_json::Value::as_str) {
         Some(sql) => {
             let statement = schema_normalized_update_shape(sql, correlation, provenance)
-                .unwrap_or_else(|| sql_statement(sql).to_owned());
+                .unwrap_or_else(|| select_shape(sql_statement(sql)));
             parts.push(format!("sql={statement}"));
         }
         None => {
@@ -15204,6 +15231,50 @@ mod tests {
         );
     }
 
+    /// A migration that adds a column changes the projection of every read of
+    /// the table. The read still asks for the same rows, so it must keep its
+    /// recorded twin and score as one call, not as an omission plus a novel
+    /// call (hyperswitch PR 15648: merchant_connector_account + webhook_token).
+    #[test]
+    fn select_pairs_across_an_added_column_but_not_across_its_rows() {
+        let provenance = CorrelationColumnProvenance::default();
+        let shape = |sql: &str| {
+            pairing_shape(
+                &serde_json::json!({"operation": "generic_filter", "table": "merchant_connector_account", "sql": sql}),
+                None,
+                &provenance,
+            )
+        };
+        let tail = " FROM \"merchant_connector_account\" WHERE (\"merchant_connector_account\".\"merchant_id\" = $1) \
+                    ORDER BY \"merchant_connector_account\".\"created_at\" ASC";
+        let recorded = format!(
+            "SELECT \"merchant_connector_account\".\"merchant_id\", \"merchant_connector_account\".\"id\"{tail}"
+        );
+        let migrated = format!(
+            "SELECT \"merchant_connector_account\".\"merchant_id\", \"merchant_connector_account\".\"id\", \
+             \"merchant_connector_account\".\"webhook_token\"{tail}"
+        );
+        assert_eq!(
+            shape(&recorded),
+            shape(&migrated),
+            "an added column must not split the read"
+        );
+
+        let other_rows = recorded.replace("\"merchant_id\" = $1", "\"profile_id\" = $1");
+        assert_ne!(
+            shape(&recorded),
+            shape(&other_rows),
+            "a different WHERE is a different read"
+        );
+
+        let count = format!("SELECT COUNT(*){tail}");
+        assert_ne!(
+            shape(&recorded),
+            shape(&count),
+            "an aggregate projection stays identity"
+        );
+    }
+
     #[test]
     fn rekeyed_write_pairs_args_free_into_one_value_divergence() {
         // GOTCHA #1: the diverged WRITE carries a mutated operand, so its args
@@ -15256,6 +15327,58 @@ mod tests {
             .unwrap();
         assert!(!c1.passed);
         assert_eq!(c1.side_effect_divergences, 1);
+    }
+
+    #[test]
+    fn select_with_an_added_column_pairs_into_one_call() {
+        // A migration added a column, so the candidate's read SELECTs one more
+        // column than the recording: its args miss the baseline. It reads the
+        // same rows at the same call site, so it must pair with its recorded
+        // twin instead of splitting into an Omitted plus a Novel.
+        let tail = " FROM \"merchant_connector_account\" WHERE (((\"merchant_connector_account\".\"merchant_id\" = $1) \
+                    AND (\"merchant_connector_account\".\"profile_id\" = $2)) \
+                    AND (\"merchant_connector_account\".\"merchant_connector_id\" IS NOT NULL)) \
+                    ORDER BY \"merchant_connector_account\".\"created_at\" ASC";
+        let args = |columns: &str| {
+            serde_json::json!({
+                "operation": "generic_filter",
+                "table": "merchant_connector_account",
+                "sql": format!("SELECT {columns}{tail}"),
+            })
+        };
+        let recorded_columns =
+            "\"merchant_connector_account\".\"merchant_id\", \"merchant_connector_account\".\"id\"";
+        let mut artifacts = art(
+            vec![
+                seq_entry_res(Some("c1"), "db", 7, serde_json::json!([{"id": "mca_1"}])),
+                span_entry(Some("c1"), 7, "root>get_or_populate_redis"),
+            ],
+            vec![with_span(
+                exec_obs(
+                    "db",
+                    Some("c1"),
+                    false,
+                    None,
+                    None,
+                    serde_json::json!([{"id": "mca_1", "webhook_token": null}]),
+                ),
+                "root>get_or_populate_redis",
+            )],
+            vec![http("c1", true, vec![])],
+        );
+        let mut recorded = omitted_ev(7, "db", Some("c1"));
+        recorded.args = args(recorded_columns).into();
+        artifacts.events.push(recorded);
+        artifacts.observed[0].args = args(&format!(
+            "{recorded_columns}, \"merchant_connector_account\".\"webhook_token\""
+        ));
+        let card = detect(&artifacts);
+        assert_eq!(card.summary.novel_calls, 0, "not a Novel");
+        assert_eq!(card.summary.omitted_calls, 0, "not an Omitted");
+        // One call whose result gained a column: still a divergence to review,
+        // now as one row that shows both sides.
+        assert_eq!(card.summary.value_divergences, 1, "one value divergence");
+        assert_eq!(card.per_boundary["db"].kinds.get("ValueDiverged"), Some(&1));
     }
 
     #[test]
