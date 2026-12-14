@@ -244,6 +244,10 @@ fn classify(tape_has: bool, m: &Side, y: &Side) -> Bucket {
     }
 }
 
+/// Revision of the delta decision rules, independent of the tree encoding.
+/// Rev 2 requires observed event schemas before producing a verdict.
+pub const DELTA_SEMANTIC_REVISION: u64 = 2;
+
 /// Whether a cached delta document is the one a request for `(y, m)` would
 /// compute now: the same two runs, built under the current rules, having
 /// passed the tape check. Both runs' trees are fixed once scored, so a
@@ -253,12 +257,32 @@ pub fn cached_is_current(doc: &serde_json::Value, y: &str, m: &str, canon_versio
     doc.get("y_run").and_then(|v| v.as_str()) == Some(y)
         && doc.get("m_run").and_then(|v| v.as_str()) == Some(m)
         && doc.get("canon_version").and_then(|v| v.as_u64()) == Some(u64::from(canon_version))
-        && doc.get("semantic_revision").and_then(|v| v.as_u64()) == Some(1)
+        && doc.get("semantic_revision").and_then(|v| v.as_u64()) == Some(DELTA_SEMANTIC_REVISION)
         && matches!(doc.get("http_comparison_mode").and_then(|v| v.as_str()), Some("legacy" | "classified"))
         && doc.get("verdict").is_some()
         // A delta cached before request counts existed lacks them; recompute it.
         && doc.get("requests").is_some()
         && super::tape::has_tape_check(doc, y, m)
+}
+
+/// Compare orchestrator runs only after both observed streams establish an
+/// event schema. Ledger-only callers can still use the pure comparison below.
+pub fn compare_observed_runs(m: &BehaviourTree, y: &BehaviourTree) -> Result<Delta, String> {
+    let unknown_schema = match (
+        m.event_schema_versions.is_empty(),
+        y.event_schema_versions.is_empty(),
+    ) {
+        (true, true) => Some("M and Y"),
+        (true, false) => Some("M"),
+        (false, true) => Some("Y"),
+        (false, false) => None,
+    };
+    if let Some(sides) = unknown_schema {
+        return Err(format!(
+            "the event schema is unknown for {sides}; read each run's tape verdict instead"
+        ));
+    }
+    three_way(m, y)
 }
 
 /// Compare Y against M with the tape as ancestor.
@@ -929,7 +953,7 @@ mod tests {
     fn checked(doc: serde_json::Value) -> serde_json::Value {
         let report = serde_json::json!({"members": ["rec-a"], "correlations": 3});
         let mut doc = doc;
-        doc["semantic_revision"] = serde_json::json!(1);
+        doc["semantic_revision"] = serde_json::json!(DELTA_SEMANTIC_REVISION);
         doc["http_comparison_mode"] = serde_json::json!("legacy");
         super::super::tape::record_tape_check(&mut doc, "y", Some(&report), "m", Some(&report))
             .unwrap();
@@ -1025,6 +1049,36 @@ mod tests {
         bumped.event_schema_versions = [11].into_iter().collect();
         let why = three_way(&m, &bumped).err().unwrap();
         assert!(why.contains("different event schemas"), "{why}");
+    }
+
+    #[test]
+    fn schemas_must_be_known_on_both_sides() {
+        let at = |seq| Address::Status {
+            correlation: "c".into(),
+            request_sequence: seq,
+        };
+        let m = tree("m", vec![(at(0), Value::Reproduced)]);
+        let y = tree("y", vec![(at(0), Value::Reproduced)]);
+        assert!(compare_observed_runs(&m, &y).is_ok());
+        let mut unknown_m = m.clone();
+        unknown_m.event_schema_versions.clear();
+        let mut unknown_y = y.clone();
+        unknown_y.event_schema_versions.clear();
+
+        for (m, y, missing) in [
+            (&unknown_m, &unknown_y, "M and Y"),
+            (&unknown_m, &y, "M"),
+            (&m, &unknown_y, "Y"),
+        ] {
+            let why = compare_observed_runs(m, y)
+                .err()
+                .expect("unknown schemas must refuse");
+            assert!(
+                why.contains(&format!("event schema is unknown for {missing}")),
+                "{why}"
+            );
+            assert!(!why.contains("different event schemas"), "{why}");
+        }
     }
 
     #[test]
