@@ -39,6 +39,9 @@
 //!                            its candidate, in either form: over it, only the
 //!                            shared-results form is written if that fits; unset =
 //!                            the default, 0 = no check
+//!   DEJA_MAX_CORRELATIONS_PER_RUN  most correlations one run drives (default 100);
+//!                            give the orchestrator the same value, since it refuses
+//!                            larger filters at submit
 
 use deja_orchestrator::lifecycle::{drive_replay_in_pod, InPodOptions, StoreCtx};
 use deja_orchestrator::{HarnessRoot, Run, RunMode, RunSpec, RunStatus};
