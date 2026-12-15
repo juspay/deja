@@ -3666,7 +3666,7 @@ async fn delta_between(
             y = behaviour_tree_for_mode(st, y_id, Some(HttpComparisonMode::Legacy)).await?;
         }
     }
-    let delta = divergence::delta::three_way(&m, &y).map_err(Unavailable::Refused)?;
+    let delta = divergence::delta::compare_observed_runs(&m, &y).map_err(Unavailable::Refused)?;
     let verdict_of = |run: &str| -> serde_json::Value {
         confined(st.root.scorecard_path(run), &st.root.root.join("runs"))
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -3679,9 +3679,8 @@ async fn delta_between(
             .map(|p| serde_json::to_value(&p.candidate_spec).unwrap_or_default())
     };
     let mut body = serde_json::to_value(&delta).unwrap_or_default();
-    // Cache-only marker distinguishes this final v6 computation from v6
-    // documents produced by a superseded draft; no Delta API field is needed.
-    body["semantic_revision"] = serde_json::json!(1);
+    // Keep the persisted verdict aligned with the delta decision rules.
+    body["semantic_revision"] = serde_json::json!(divergence::delta::DELTA_SEMANTIC_REVISION);
     // Recorded in the body so a cached copy shows it passed the check.
     divergence::tape::record_tape_check(&mut body, y_id, Some(&y_report), m_id, Some(&m_report))
         .map_err(refuse)?;
@@ -8621,7 +8620,8 @@ mod tests {
         let cache = deja_orchestrator::delta_cache_of(&ledger);
         let mut doc = serde_json::json!({
             "y_run": "run-Y", "m_run": "run-M", "canon_version": CANON_VERSION,
-            "semantic_revision": 1, "http_comparison_mode": "legacy", "verdict": {"pass": true}, "requests": {},
+            "semantic_revision": divergence::delta::DELTA_SEMANTIC_REVISION,
+            "http_comparison_mode": "legacy", "verdict": {"pass": true}, "requests": {},
         });
 
         std::fs::write(&cache, doc.to_string()).unwrap();
@@ -8644,6 +8644,42 @@ mod tests {
         std::fs::write(&cache, doc.to_string()).unwrap();
         let served = super::delta_for_run(&st, "run-Y", "run-M").await;
         assert_eq!(served.ok(), Some(doc));
+    }
+
+    #[tokio::test]
+    async fn a_cached_delta_from_before_the_schema_guard_is_not_served() {
+        use divergence::behaviour_tree::CANON_VERSION;
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        let ledger = st.root.call_ledger_path("run-Y");
+        std::fs::write(&ledger, "").unwrap();
+        let cache = deja_orchestrator::delta_cache_of(&ledger);
+        let report = serde_json::json!({"members": ["rec-a"], "correlations": 3});
+        let mut old = serde_json::json!({
+            "y_run": "run-Y", "m_run": "run-M", "canon_version": CANON_VERSION,
+            "semantic_revision": 1, "http_comparison_mode": "legacy", "verdict": {"pass": true}, "requests": {},
+        });
+        divergence::tape::record_tape_check(
+            &mut old,
+            "run-Y",
+            Some(&report),
+            "run-M",
+            Some(&report),
+        )
+        .unwrap();
+        std::fs::write(&cache, old.to_string()).unwrap();
+
+        // With no store, a cache miss reaches the ingest-report refusal.
+        // A stale cache hit incorrectly returns the old passing verdict.
+        let served = super::delta_for_run(&st, "run-Y", "run-M").await;
+        assert!(
+            served
+                .as_ref()
+                .err()
+                .and_then(refused)
+                .is_some_and(|why| why.contains("ingest report")),
+            "an old cached delta was served: {served:?}",
+        );
     }
 
     /// A baseline that has not ingested yet has no report: that is a wait,
