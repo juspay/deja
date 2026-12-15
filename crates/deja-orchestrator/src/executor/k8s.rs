@@ -20,6 +20,9 @@ use serde_json::Value;
 /// Standard in-pod mount for the service account.
 const SA_ROOT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
+/// Objects per LIST page; a run's Job or pod carrying its config can be tens of KB.
+const LIST_PAGE: u32 = 50;
+
 #[derive(Debug)]
 pub enum KubeError {
     /// Missing/invalid in-cluster config (env or mounted SA files).
@@ -183,18 +186,10 @@ impl<T: KubeTransport> KubeApi<T> {
     /// verbatim in the query param, as in [`Self::list_jobs`]; the selectors used
     /// here are label names and run ids, which are DNS-1123 safe.
     pub fn list_pods(&self, ns: &str, label_selector: &str) -> Result<Vec<Value>, KubeError> {
-        let req = KubeRequest {
-            method: "GET",
-            path: format!("/api/v1/namespaces/{ns}/pods?labelSelector={label_selector}"),
-            body: None,
-            content_type: None,
-        };
-        let list = self.expect_2xx(self.transport.send(&req)?, label_selector)?;
-        Ok(list
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.list_paged(
+            &format!("/api/v1/namespaces/{ns}/pods?labelSelector={label_selector}"),
+            label_selector,
+        )
     }
 
     /// GET one container's log. Returns plain text, not JSON.
@@ -281,18 +276,41 @@ impl<T: KubeTransport> KubeApi<T> {
     /// values are DNS-1123 (alphanumeric plus `-_.`), so no escaping is needed
     /// (matching the raw query style of `delete_job`).
     pub fn list_jobs(&self, ns: &str, label_selector: &str) -> Result<Vec<Value>, KubeError> {
-        let req = KubeRequest {
-            method: "GET",
-            path: format!("/apis/batch/v1/namespaces/{ns}/jobs?labelSelector={label_selector}"),
-            body: None,
-            content_type: None,
-        };
-        let body = self.expect_2xx(self.transport.send(&req)?, "jobs")?;
-        Ok(body
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.list_paged(
+            &format!("/apis/batch/v1/namespaces/{ns}/jobs?labelSelector={label_selector}"),
+            "jobs",
+        )
+    }
+
+    /// LIST `query` (a path with a query string) in pages, so no one response nears the body limit.
+    fn list_paged(&self, query: &str, name: &str) -> Result<Vec<Value>, KubeError> {
+        let mut items = Vec::new();
+        let mut next = String::new();
+        loop {
+            let mut path = format!("{query}&limit={LIST_PAGE}");
+            if !next.is_empty() {
+                // The apiserver's continue token is URL-safe base64.
+                path.push_str(&format!("&continue={next}"));
+            }
+            let req = KubeRequest {
+                method: "GET",
+                path,
+                body: None,
+                content_type: None,
+            };
+            let body = self.expect_2xx(self.transport.send(&req)?, name)?;
+            if let Some(page) = body.get("items").and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            next = body
+                .pointer("/metadata/continue")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if next.is_empty() {
+                return Ok(items);
+            }
+        }
     }
 
     /// DELETE a Job. `propagationPolicy=Background` so the pods go too.
@@ -459,7 +477,10 @@ fn read_response(status: u16, resp: ureq::Response) -> Result<KubeResponse, Kube
     // text. Read the body once and parse if we can; otherwise carry it through as
     // a string rather than discarding it, so a container's output is usable.
     // An empty body (204) stays null — the verb layer keys off status there.
-    let raw = resp.into_string().unwrap_or_default();
+    // An unread body is an error, never an empty one: an empty JobList reads as "no Jobs".
+    let raw = resp
+        .into_string()
+        .map_err(|e| KubeError::Transport(format!("read {status} response body: {e}")))?;
     let body = serde_json::from_str::<Value>(&raw).unwrap_or({
         if raw.is_empty() {
             Value::Null
@@ -591,8 +612,36 @@ mod tests {
         assert_eq!(seen[0].0, "GET");
         assert_eq!(
             seen[0].1,
-            "/apis/batch/v1/namespaces/replay-sbx/jobs?labelSelector=deja.run-id"
+            "/apis/batch/v1/namespaces/replay-sbx/jobs?labelSelector=deja.run-id&limit=50"
         );
+    }
+
+    #[test]
+    fn list_jobs_follows_continue_across_pages() {
+        let page = |name: &str, cont: &str| json!({ "metadata": { "continue": cont }, "items": [{ "metadata": { "name": name } }] });
+        let api = KubeApi::new(FakeTransport::new(vec![
+            resp(200, page("j1", "tok-1")),
+            resp(200, page("j2", "")),
+        ]));
+        let items = api
+            .list_jobs("replay-sbx", "deja.run-id")
+            .expect("list jobs");
+        assert_eq!(items.len(), 2);
+        let seen = api.transport.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[0].1.contains("continue="));
+        assert!(seen[1].1.ends_with("&limit=50&continue=tok-1"));
+    }
+
+    #[test]
+    fn unreadable_body_is_an_error_not_empty() {
+        // ureq refuses to buffer a body over 10 MiB into a String.
+        let big = "x".repeat(11 * 1024 * 1024);
+        let resp = ureq::Response::new(200, "OK", &big).expect("response");
+        assert!(matches!(
+            read_response(200, resp),
+            Err(KubeError::Transport(_))
+        ));
     }
 
     #[test]
