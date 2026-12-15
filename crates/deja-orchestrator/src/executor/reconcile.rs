@@ -503,6 +503,8 @@ async fn reconcile_pass<T>(
             ReconcileAction::OrphanFail { run_id, reason } => {
                 orphaned += 1;
                 settle(store, run_id, false, reason).await;
+                // Delete by name: a Job the LIST missed would otherwise stay suspended forever.
+                reclaim(api, cfg, run_id).await;
             }
             ReconcileAction::Wait { .. } => waiting += 1,
         }
@@ -572,15 +574,21 @@ async fn reconcile_pass<T>(
         // Reclaim the node. The run is settled either way, but a Job left behind
         // goes on holding a pod that cannot finish — which is the whole failure
         // being reported here.
-        let api_for_kill = api.clone();
-        let (ns, run_id) = (cfg.jobs_namespace.clone(), pod.run_id.clone());
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
-            super::launch::kill_run(&api_for_kill, &ns, &run_id)
-        })
-        .await
-        {
-            eprintln!("reconcile: {}: could not delete its Job: {e}", pod.run_id);
-        }
+        reclaim(api, cfg, &pod.run_id).await;
+    }
+}
+
+/// Delete a failed run's Job and pods; idempotent, so a Job already gone is fine.
+async fn reclaim<T>(api: &Arc<KubeApi<T>>, cfg: &K8sExecutorConfig, run_id: &str)
+where
+    T: KubeTransport + Send + Sync + 'static,
+{
+    let api_for_kill = api.clone();
+    let (ns, id) = (cfg.jobs_namespace.clone(), run_id.to_owned());
+    if let Ok(Err(e)) =
+        tokio::task::spawn_blocking(move || super::launch::kill_run(&api_for_kill, &ns, &id)).await
+    {
+        eprintln!("reconcile: {run_id}: could not delete its Job: {e}");
     }
 }
 
