@@ -679,7 +679,7 @@ struct BoundaryEventHead {
     graph_node_id: Option<u64>,
 }
 
-fn de_opt_u64<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+pub(crate) fn de_opt_u64<'de, D>(de: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

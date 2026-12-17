@@ -753,7 +753,7 @@ fn drive_record(
         total,
         "compacting + pulling session from S3",
     );
-    pull_recording(root, ctx, &recording_id, run.spec.system())?;
+    pull_recording(root, ctx, &recording_id, run.spec.system(), None)?;
 
     // Register what this run produced. Execution-graph nodes ride the tape
     // itself as `DejaRecord::GraphNode` lines, so the events artifact is the
@@ -779,7 +779,7 @@ fn drive_replay(
     let total = 6;
     set_status(root, run, RunStatus::Resolving, None);
     ctx.run_state("resolving");
-    let recording_id = stage_resolve_recording(root, run, ctx, total)?;
+    let recording_id = stage_resolve_recording(root, run, ctx, total, false)?;
     // ONE scope for the whole run: the same object renders the lookup table,
     // seeds the stores, drives the kernel and scores the result, so the four
     // stages cannot disagree about which test cases this run covers.
@@ -912,6 +912,7 @@ fn stage_resolve_recording(
     run: &mut Run,
     ctx: &StoreCtx,
     total: u32,
+    own_root: bool,
 ) -> Result<String, String> {
     // A GROUP wins over a single id when both are set, and says so rather than
     // resolving one silently. Naming both is a caller that has not decided, and
@@ -962,8 +963,12 @@ fn stage_resolve_recording(
                 total,
                 &format!("fetching recording {recording_id}"),
             );
-            if !crate::scope::TapeSlot::is_materialized(root, &recording_id) {
-                pull_recording(root, ctx, &recording_id, run.spec.system())?;
+            // A shared root keeps one write-once whole tape: a scoped re-pull would replace a tape another run is reading.
+            let choice = if own_root { case_choice(run)? } else { None };
+            if !crate::scope::TapeSlot::is_materialized(root, &recording_id)
+                || !tape_holds(root, &recording_id, choice.as_ref())
+            {
+                pull_recording(root, ctx, &recording_id, run.spec.system(), choice.as_ref())?;
             }
             recording_id
         }
@@ -979,6 +984,42 @@ fn stage_resolve_recording(
     Ok(recording_id)
 }
 
+/// The cases a replay's pull writes: the run's own list, or the first
+/// admissible ones up to the cap. `None` for any other mode, which pulls whole.
+fn case_choice(run: &Run) -> Result<Option<crate::s3::CaseChoice>, String> {
+    if run.spec.mode != crate::RunMode::Replay {
+        return Ok(None);
+    }
+    let requested = run.spec.correlation_filter.as_deref();
+    crate::scope::check_requested_correlations(requested)?;
+    Ok(Some(
+        match crate::scope::RunScope::from_filter(requested).ids() {
+            Some(ids) => crate::s3::CaseChoice::Named(ids.clone()),
+            None => {
+                crate::s3::CaseChoice::FirstAdmissible(crate::scope::max_correlations_per_run())
+            }
+        },
+    ))
+}
+
+/// Whether the tape on disk holds what this run needs: a whole tape holds any
+/// choice, a scoped one only the choice it was written for.
+fn tape_holds(
+    root: &HarnessRoot,
+    recording_id: &str,
+    choice: Option<&crate::s3::CaseChoice>,
+) -> bool {
+    let path = crate::scope::TapeSlot::ingest_report_path(root, recording_id);
+    let scoped_for = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .and_then(|v| v.pointer("/scope/choice")?.as_str().map(str::to_owned));
+    match scoped_for {
+        None => true,
+        Some(key) => choice.is_some_and(|c| c.key() == key),
+    }
+}
+
 /// Which of a tape's correlations the ingest could show whole.
 ///
 /// Two states, because "the ingest checked and these failed" and "nothing
@@ -991,6 +1032,8 @@ enum TapeAdmission {
     /// The ingest computed admission over this tape.
     Computed {
         checked: usize,
+        /// The recording's whole count; above `checked` when the pull was scoped.
+        in_recording: usize,
         admitted: usize,
         /// `correlation_id -> reason`, for every correlation that failed.
         excluded: std::collections::BTreeMap<String, String>,
@@ -1023,12 +1066,15 @@ impl TapeAdmission {
         match self {
             TapeAdmission::Computed {
                 checked,
+                in_recording,
                 admitted,
                 excluded,
             } => format!(
-                "recording {recording_id}: {admitted} of {checked} correlation(s) can be shown \
-                 whole (dense request_sequence + their `http_incoming`); {} excluded",
-                excluded.len()
+                "recording {recording_id}: {admitted} of {checked} correlation(s) checked can be \
+                 shown whole (dense request_sequence + their `http_incoming`); {} excluded; {} in \
+                 the recording",
+                excluded.len(),
+                in_recording
             ),
             TapeAdmission::Unproven(why) => format!(
                 "recording {recording_id}: correlation admission UNPROVEN — {why}. Re-pull it to \
@@ -1090,11 +1136,16 @@ fn tape_admission(root: &HarnessRoot, recording_id: &str) -> TapeAdmission {
                 .collect()
         })
         .unwrap_or_default();
+    let checked = value
+        .pointer("/delivery/correlations_checked")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(admitted + excluded.len() as u64) as usize;
     TapeAdmission::Computed {
-        checked: value
-            .pointer("/delivery/correlations_checked")
+        checked,
+        in_recording: value
+            .pointer("/scope/correlations_in_day")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(admitted + excluded.len() as u64) as usize,
+            .map_or(checked, |n| n as usize),
         admitted: admitted as usize,
         excluded,
     }
@@ -1135,6 +1186,7 @@ fn admission_stamp(admission: &TapeAdmission, recording_id: &str, run: &Run) -> 
         },
         TapeAdmission::Computed {
             checked,
+            in_recording,
             admitted,
             excluded,
         } => AdmissionStamp {
@@ -1155,7 +1207,8 @@ fn admission_stamp(admission: &TapeAdmission, recording_id: &str, run: &Run) -> 
             value: serde_json::json!({
                 "recording_id": recording_id,
                 "state": "computed",
-                "correlations_in_recording": checked,
+                "correlations_in_recording": in_recording,
+                "correlations_checked": checked,
                 "correlations_admissible": admitted,
                 "correlations_driven": driven,
                 "correlations_excluded": excluded,
@@ -2011,7 +2064,8 @@ pub fn drive_replay_in_pod(
     let total = 6;
     set_status(root, run, RunStatus::Resolving, None);
     ctx.run_state("resolving");
-    let recording_id = stage_resolve_recording(root, run, ctx, total)?;
+    // The runner pod's root is its own, so its tape can be scoped to this run.
+    let recording_id = stage_resolve_recording(root, run, ctx, total, true)?;
     // ONE scope for the whole run: the same object renders the lookup table,
     // seeds the stores, drives the kernel and scores the result, so the four
     // stages cannot disagree about which test cases this run covers.
@@ -6280,6 +6334,7 @@ fn pull_recording(
     ctx: &StoreCtx,
     recording_id: &str,
     system: &str,
+    choice: Option<&crate::s3::CaseChoice>,
 ) -> Result<(), String> {
     // Resolved through the registry, like every other reader of a recording. It
     // used to be the deployment's default bucket, so a run whose recording lives
@@ -6446,7 +6501,14 @@ fn pull_recording(
 
     let dest = crate::scope::TapeSlot::for_write(root, recording_id);
     let refs: Vec<&str> = members.iter().map(String::as_str).collect();
-    let (mut report, manifests) = crate::s3::pull_recordings(&cfg, &refs, &dest)?;
+    let scoped = match choice {
+        Some(choice) => crate::s3::pull_recordings_scoped(&cfg, &refs, &dest, choice)?,
+        None => None,
+    };
+    let (mut report, manifests) = match scoped {
+        Some(pulled) => pulled,
+        None => crate::s3::pull_recordings(&cfg, &refs, &dest)?,
+    };
     // Beside `members`, which names what the pull DID draw from. Without this
     // the artifact describes a partial run as a whole one, and the exclusion
     // survives only as prose in a log.
@@ -6476,7 +6538,13 @@ fn pull_recording(
     eprintln!("lifecycle: {line}");
     ctx.log("ingest", &line);
     if report.events_out == 0 {
-        return Err(format!("recording {recording_id} pulled empty from S3"));
+        return Err(match &report.scope {
+            Some(scope) => format!(
+                "recording {recording_id} holds none of this run's cases ({})",
+                scope.choice
+            ),
+            None => format!("recording {recording_id} pulled empty from S3"),
+        });
     }
     // Consumer shim: deja-tui / deja-semantic-metrics historically read the
     // JSONL primary at {root}/recording/semantic-events.jsonl. Kafka is the
@@ -6513,7 +6581,10 @@ fn pull_recording(
     ctx.recording(
         recording_id,
         dest.to_str(),
-        Some(report.events_out as i64),
+        // The day's own count, not a scoped tape's.
+        Some(report.scope.as_ref().map_or(report.events_out, |s| {
+            s.events_in_day + s.graph_nodes_in_day
+        }) as i64),
         Some(report.correlations as i64),
         bytes,
         serde_json::to_value(&manifest).ok().as_ref(),
@@ -6536,7 +6607,7 @@ fn resolve_recording_from_source(
     wanted: Option<&str>,
 ) -> Result<String, String> {
     if let Some(id) = wanted {
-        if crate::scope::TapeSlot::is_materialized(root, id) {
+        if crate::scope::TapeSlot::is_materialized(root, id) && tape_holds(root, id, None) {
             eprintln!("lifecycle: recording {id} already ingested; reusing");
             return Ok(id.to_owned());
         }
@@ -6605,7 +6676,10 @@ fn resolve_recording_from_source(
     ctx.recording(
         &resolved,
         dest.to_str(),
-        Some(report.events_out as i64),
+        // The day's own count, not a scoped tape's.
+        Some(report.scope.as_ref().map_or(report.events_out, |s| {
+            s.events_in_day + s.graph_nodes_in_day
+        }) as i64),
         Some(report.correlations as i64),
         bytes,
         None,
@@ -9600,6 +9674,7 @@ mod tests {
                 ..Default::default()
             },
             renumbered: Vec::new(),
+            scope: None,
         };
         let path = crate::scope::TapeSlot::ingest_report_path(root, recording_id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -9735,6 +9810,47 @@ mod tests {
         );
     }
 
+    /// A whole tape serves any run; a scoped one only its own cases, and admission names the day's count.
+    #[test]
+    fn a_scoped_tape_is_reused_only_for_its_own_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = HarnessRoot::new(dir.path()).unwrap();
+        let path = crate::scope::TapeSlot::ingest_report_path(&root, "rec");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let first = crate::s3::CaseChoice::FirstAdmissible(100);
+        let other = crate::s3::CaseChoice::FirstAdmissible(500);
+        std::fs::write(&path, br#"{"delivery":{"correlations_admitted":2}}"#).unwrap();
+        assert!(tape_holds(&root, "rec", Some(&other)));
+        assert!(tape_holds(&root, "rec", None));
+
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"delivery":{{"correlations_checked":3,"correlations_admitted":2,
+                "correlations_excluded":[{{"correlation_id":"c"}}]}},
+                "scope":{{"choice":"{}","correlations_in_day":2417}}}}"#,
+                first.key()
+            ),
+        )
+        .unwrap();
+        assert!(tape_holds(&root, "rec", Some(&first)));
+        assert!(!tape_holds(&root, "rec", Some(&other)));
+        assert!(
+            !tape_holds(&root, "rec", None),
+            "a whole-tape reader re-pulls"
+        );
+        let admission = tape_admission(&root, "rec");
+        assert!(matches!(
+            admission,
+            TapeAdmission::Computed {
+                checked: 3,
+                in_recording: 2417,
+                admitted: 2,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn a_tape_with_no_admission_accounting_is_unproven_not_refused() {
         // A tape pulled by an older build was never checked. That is the
@@ -9783,6 +9899,7 @@ mod tests {
         let clean = admission_stamp(
             &TapeAdmission::Computed {
                 checked: 47,
+                in_recording: 47,
                 admitted: 47,
                 excluded: Default::default(),
             },
@@ -9808,6 +9925,7 @@ mod tests {
         let stamp = admission_stamp(
             &TapeAdmission::Computed {
                 checked: 53,
+                in_recording: 53,
                 admitted: 52,
                 excluded,
             },
@@ -9866,6 +9984,7 @@ mod tests {
             admission,
             TapeAdmission::Computed {
                 checked: 4,
+                in_recording: 4,
                 admitted: 2,
                 excluded: [
                     (

@@ -1810,6 +1810,94 @@ async fn session_lines(
     Ok(lines)
 }
 
+/// A sealed session's data parts, held compressed so they can be read more
+/// than once without holding them decoded.
+pub struct FetchedParts {
+    parts: Vec<(String, bytes::Bytes)>,
+}
+
+/// Fetch a sealed session's data parts, compressed.
+pub fn fetch_session_parts(
+    cfg: &S3Config,
+    manifest: &SessionManifest,
+) -> Result<FetchedParts, String> {
+    let store = cfg.build()?;
+    let rt = runtime()?;
+    rt.block_on(async {
+        let mut parts = Vec::with_capacity(manifest.data_parts.len());
+        for part in &manifest.data_parts {
+            let path = object_store::path::Path::from(part.key.as_str());
+            let bytes = store
+                .get(&path)
+                .await
+                .map_err(|e| format!("s3 get {path}: {e}"))?
+                .bytes()
+                .await
+                .map_err(|e| format!("s3 read {path}: {e}"))?;
+            parts.push((part.key.clone(), bytes));
+        }
+        Ok(FetchedParts { parts })
+    })
+}
+
+impl FetchedParts {
+    /// Parts given as `(key, bytes)`, for tests.
+    pub fn from_parts(parts: Vec<(String, Vec<u8>)>) -> Self {
+        Self {
+            parts: parts
+                .into_iter()
+                .map(|(key, bytes)| (key, bytes::Bytes::from(bytes)))
+                .collect(),
+        }
+    }
+
+    /// Every envelope line in seal order; a `.zst` part is decoded a line at a time.
+    pub fn for_each_line(
+        &self,
+        mut f: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::io::BufRead;
+        for (key, bytes) in &self.parts {
+            let mut visit = |line: &[u8]| -> Result<(), String> {
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(());
+                }
+                f(&String::from_utf8_lossy(line))
+            };
+            if key.ends_with(".zst") {
+                let decoder = zstd::stream::read::Decoder::new(&bytes[..])
+                    .map_err(|e| format!("zstd {key}: {e}"))?;
+                for line in std::io::BufReader::new(decoder).split(b'\n') {
+                    visit(&line.map_err(|e| format!("zstd {key}: {e}"))?)?;
+                }
+            } else {
+                for line in decode_object(key, bytes.clone())?.split(|&b| b == b'\n') {
+                    visit(line)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One manifest's correlation index: `Ok(None)` for a seal without one.
+pub type IndexRead = Result<Option<Vec<CorrelationSummary>>, String>;
+
+/// The correlation index of each sealed manifest, fetched concurrently, in `manifests` order.
+pub fn read_correlation_indexes(
+    cfg: &S3Config,
+    manifests: &[SessionManifest],
+) -> Result<Vec<IndexRead>, String> {
+    use futures::StreamExt;
+    let store = cfg.build()?;
+    let rt = runtime()?;
+    Ok(rt.block_on(
+        futures::stream::iter(manifests.iter().map(|m| correlation_index_of(&store, m)))
+            .buffered(MANIFEST_FETCH_CONCURRENCY)
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// Compact one session: landing objects → data parts + correlations index,
 /// manifest written last (the seal). Idempotent — recompacting the same landing
 /// data writes identical bytes to identical keys.
@@ -6100,5 +6188,23 @@ s3_bucket = "ucs-deja"
             DEFAULT_REGION, "us-east-1",
             "the default every deployment had"
         );
+    }
+
+    /// A `.zst` part is read a line at a time, blank lines skipped, in order.
+    #[test]
+    fn fetched_parts_yield_their_lines_in_order() {
+        let zst = zstd::encode_all(&b"a\n\nb\n"[..], 3).expect("zstd");
+        let parts = FetchedParts::from_parts(vec![
+            ("part-00000.ndjsonl.zst".to_owned(), zst),
+            ("part-00001.ndjsonl".to_owned(), b"c\n".to_vec()),
+        ]);
+        let mut seen = Vec::new();
+        parts
+            .for_each_line(|l| {
+                seen.push(l.to_owned());
+                Ok(())
+            })
+            .expect("read");
+        assert_eq!(seen, ["a", "b", "c"]);
     }
 }
