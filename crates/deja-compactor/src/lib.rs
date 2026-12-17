@@ -186,10 +186,19 @@ impl S3Config {
     }
 
     pub fn build(&self) -> Result<DynStore, String> {
-        let region = self.effective_region();
-        let mut builder = AmazonS3Builder::new()
+        let store = self
+            .builder(&self.effective_region())
+            .build()
+            .map_err(|e| format!("s3 client: {e}"))?;
+        Ok(self.scope_store(Arc::new(store)))
+    }
+
+    /// The S3 client builder for `region`, over the pod's ambient `AWS_*` credentials.
+    fn builder(&self, region: &str) -> AmazonS3Builder {
+        // `from_env`: object_store 0.12+ reads the IRSA web identity only from the builder.
+        let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&self.bucket)
-            .with_region(&region)
+            .with_region(region)
             .with_allow_http(self.allow_http);
 
         // Empty endpoint → let object_store derive the AWS virtual-hosted
@@ -205,9 +214,7 @@ impl S3Config {
                 .with_access_key_id(&self.access_key)
                 .with_secret_access_key(&self.secret_key);
         }
-
-        let store = builder.build().map_err(|e| format!("s3 client: {e}"))?;
-        Ok(self.scope_store(Arc::new(store)))
+        builder
     }
 
     /// Confine `store` to this config's prefix.
@@ -5991,6 +5998,25 @@ s3_bucket = "ucs-deja"
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |k: &str| vars.get(k).cloned()
+    }
+
+    #[test]
+    fn the_builder_picks_up_the_pods_irsa_role() {
+        std::env::set_var("AWS_ROLE_ARN", "arn:aws:iam::0:role/deja-test");
+        std::env::set_var("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/irsa/token");
+        let b = cfg_at("").builder("ap-south-2");
+        std::env::remove_var("AWS_ROLE_ARN");
+        std::env::remove_var("AWS_WEB_IDENTITY_TOKEN_FILE");
+        use object_store::aws::AmazonS3ConfigKey as K;
+        assert_eq!(
+            b.get_config_value(&K::RoleArn).as_deref(),
+            Some("arn:aws:iam::0:role/deja-test")
+        );
+        assert_eq!(
+            b.get_config_value(&K::WebIdentityTokenFile).as_deref(),
+            Some("/var/run/irsa/token")
+        );
+        assert_eq!(b.get_config_value(&K::Bucket).as_deref(), Some("shared"));
     }
 
     fn unconfigured() -> S3Config {
