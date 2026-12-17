@@ -3446,19 +3446,7 @@ mod tests {
         let scoped = scope_day(&members, &CaseChoice::FirstAdmissible(2)).expect("scoped");
         assert_eq!(scoped.fetched, ["m0", "m1"]);
 
-        // The whole day, written as `pull_recordings` writes it.
-        let mut renumbering = Renumbering::default();
-        let mut whole = String::new();
-        for (manifest, _, lines) in &members {
-            let mut collated = collate(&[lines.join("\n").into_bytes()]);
-            renumbering
-                .apply(&manifest.session_id, &mut collated)
-                .expect("placed");
-            for (_, _, _, line) in &collated.events {
-                whole.push_str(line);
-                whole.push('\n');
-            }
-        }
+        let whole = whole_day(&members);
         let dir = tempfile::tempdir().expect("tempdir");
         let root = crate::HarnessRoot::new(dir.path()).expect("root");
         let path = crate::scope::TapeSlot::for_write(&root, "day");
@@ -3484,5 +3472,90 @@ mod tests {
             })
             .collect();
         assert_eq!(scoped.lines, expected);
+    }
+
+    /// The whole day, written as `pull_recordings` writes it.
+    fn whole_day(
+        members: &[(
+            deja_compactor::SessionManifest,
+            Vec<CorrelationSummary>,
+            Vec<String>,
+        )],
+    ) -> String {
+        let mut renumbering = Renumbering::default();
+        let mut whole = String::new();
+        for (manifest, _, lines) in members {
+            let mut collated = collate(&[lines.join("\n").into_bytes()]);
+            renumbering
+                .apply(&manifest.session_id, &mut collated)
+                .expect("placed");
+            for (_, _, _, line) in &collated.events {
+                whole.push_str(line);
+                whole.push('\n');
+            }
+        }
+        whole
+    }
+
+    /// A skipped member between two read ones still moves the later one by its manifest's extent.
+    #[test]
+    fn a_skipped_member_between_read_ones_keeps_the_later_sequences() {
+        let members = [
+            (
+                member_sealed("m0", 1, 1),
+                vec![row(Some("a"), &["db", "http_incoming"])],
+                vec![
+                    node("m0", 0, None, "a"),
+                    ev("m0", 0, Some("a"), 0, "http_incoming", 0),
+                    ev("m0", 1, Some("a"), 1, "db", 0),
+                ],
+            ),
+            (
+                member_sealed("m1", 3, 1),
+                vec![row(Some("b"), &["db", "http_incoming"])],
+                vec![
+                    node("m1", 0, None, "b"),
+                    ev("m1", 0, Some("b"), 0, "http_incoming", 0),
+                    ev("m1", 1, Some("b"), 1, "db", 0),
+                    // Sequence 2 never arrived, so m1 spans 4 sequences with 3 events.
+                    ev("m1", 3, Some("b"), 3, "db", 0),
+                ],
+            ),
+            (
+                member_sealed("m2", 1, 1),
+                vec![row(Some("c"), &["db", "http_incoming"])],
+                vec![
+                    node("m2", 0, None, "c"),
+                    ev("m2", 0, Some("c"), 0, "http_incoming", 0),
+                    ev("m2", 1, Some("c"), 1, "db", 0),
+                ],
+            ),
+        ];
+        let named = CaseChoice::Named(["a".to_owned(), "c".to_owned()].into_iter().collect());
+        let scoped = scope_day(&members, &named).expect("scoped");
+        assert_eq!(scoped.fetched, ["m0", "m2"], "m1 holds neither case");
+
+        // Node ids are placed over the members read, so events are compared without them.
+        let events = |lines: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+            lines
+                .into_iter()
+                .filter(|v| v["record_kind"] == "boundary_event")
+                .map(|mut v| {
+                    v.as_object_mut().map(|o| o.remove("graph_node_id"));
+                    v
+                })
+                .collect()
+        };
+        let expected: Vec<serde_json::Value> = whole_day(&members)
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a tape line"))
+            .filter(|v| matches!(v["correlation_id"].as_str(), Some("a" | "c")))
+            .collect();
+        assert_eq!(events(scoped.lines.clone()), events(expected));
+        assert_eq!(
+            cases_on(&scoped.lines)[2],
+            (Some("c"), 6),
+            "2 from m0, 4 from m1"
+        );
     }
 }
