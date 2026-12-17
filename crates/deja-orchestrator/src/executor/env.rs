@@ -136,6 +136,12 @@ pub fn runner_env(
         EnvUpsert::new(container, "DEJA_RUN_SPEC", run_spec_json),
     ];
     env.extend(declared_config_env(container));
+    // The launcher's own cap, so the pod resolves a run's cases by the value its submit was checked against.
+    env.push(EnvUpsert::new(
+        container,
+        crate::scope::MAX_CORRELATIONS_PER_RUN_ENV,
+        crate::scope::max_correlations_per_run().to_string(),
+    ));
     if let Some(fp) = expected_migrations {
         // Newline-separated — the runner parses RUNNER_EXPECTED_MIGRATIONS the
         // same way (one version per line).
@@ -208,6 +214,10 @@ mod tests {
             "0001\n0002"
         );
         assert_eq!(find(&with, "DEJA_RUN_ID").value, "run-5");
+        assert_eq!(
+            find(&with, crate::scope::MAX_CORRELATIONS_PER_RUN_ENV).value,
+            crate::scope::max_correlations_per_run().to_string()
+        );
         assert!(with.iter().all(|e| e.container == "runner"));
     }
 

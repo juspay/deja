@@ -43,7 +43,9 @@ use crate::{HarnessRoot, Run, RunSpec};
 /// than to everything.
 pub const MAX_CORRELATIONS_PER_RUN: usize = 100;
 
-/// Overrides [`MAX_CORRELATIONS_PER_RUN`] with a positive count.
+/// Overrides [`MAX_CORRELATIONS_PER_RUN`] with a positive count; the orchestrator forwards its value to the runner pod.
+///
+/// The lookup table grows with it and its byte budget is the real bound: 500 cases of a 64-member day rendered a 169 MB table, over the 72.3 MB default.
 pub const MAX_CORRELATIONS_PER_RUN_ENV: &str = "DEJA_MAX_CORRELATIONS_PER_RUN";
 
 /// The most correlations one replay run drives.

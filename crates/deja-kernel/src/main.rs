@@ -280,8 +280,17 @@ struct Tape {
     uncorrelated: usize,
 }
 
+/// The two fields routing needs; the rest of an out-of-scope line is never built.
+#[derive(serde::Deserialize)]
+struct LineHead {
+    #[serde(default)]
+    record_kind: Option<String>,
+    #[serde(default)]
+    correlation_id: Option<serde_json::Value>,
+}
+
 /// Read the tape, keeping only the events of `filter`'s correlations (all of
-/// them when there is no filter). Out-of-scope events are never deserialized.
+/// them when there is no filter). Out-of-scope events are read for two fields and never built.
 fn load_recording(
     path: &PathBuf,
     filter: Option<&std::collections::BTreeSet<String>>,
@@ -301,32 +310,31 @@ fn load_recording(
         // events deserialize with the tag beside their flat fields (serde
         // ignores the extra key); graph nodes ride the same stream but are
         // not driveable, so they skip silently.
-        let value = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(value) => value,
+        let head = match serde_json::from_str::<LineHead>(&line) {
+            Ok(head) => head,
             Err(err) => {
                 eprintln!("deja-kernel: skipping unparseable line: {err}");
                 continue;
             }
         };
-        match value.get("record_kind").and_then(|k| k.as_str()) {
+        match head.record_kind.as_deref() {
             Some("boundary_event") => {
-                match value.get("correlation_id") {
+                match head.correlation_id {
                     // Never driven, so counted rather than kept.
-                    None | Some(serde_json::Value::Null) => {
+                    None => {
                         uncorrelated += 1;
                         continue;
                     }
                     Some(serde_json::Value::String(id)) => {
-                        if !correlations.contains(id) {
-                            correlations.insert(id.clone());
-                        }
-                        if filter.is_some_and(|f| !f.contains(id)) {
+                        let skip = filter.is_some_and(|f| !f.contains(&id));
+                        correlations.insert(id);
+                        if skip {
                             continue;
                         }
                     }
                     Some(_) => {}
                 }
-                match serde_json::from_value::<BoundaryEvent>(value) {
+                match serde_json::from_str::<BoundaryEvent>(&line) {
                     Ok(ev) => events.push(ev),
                     Err(err) => {
                         eprintln!("deja-kernel: skipping unparseable boundary_event: {err}");
