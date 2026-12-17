@@ -81,7 +81,7 @@ pub(crate) mod test_env {
 
 use futures::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
-use object_store::{ObjectStore, WriteMultipart};
+use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 use serde::{Deserialize, Serialize};
 
 type DynStore = Arc<dyn ObjectStore>;
@@ -3750,7 +3750,7 @@ mod tests {
         async fn put_multipart_opts(
             &self,
             location: &object_store::path::Path,
-            opts: object_store::PutMultipartOpts,
+            opts: object_store::PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.multiparts
                 .lock()
@@ -3776,14 +3776,21 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'_, object_store::Result<object_store::ObjectMeta>>
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
             self.inner.list(prefix)
         }
@@ -3795,20 +3802,13 @@ mod tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(
+        async fn copy_opts(
             &self,
             from: &object_store::path::Path,
             to: &object_store::path::Path,
+            options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -4935,7 +4935,7 @@ mod tests {
                 .list(Some(&object_store::path::Path::from(
                     DEFAULT_RECORDING_ROOT,
                 )))
-                .map_ok(|m| m.size as u64)
+                .map_ok(|m| m.size)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
