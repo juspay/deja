@@ -3133,7 +3133,7 @@ mod tests {
     fn node(member: &str, id: u64, parent: Option<u64>, case: &str) -> String {
         let parent = parent.map_or("null".to_owned(), |p| p.to_string());
         format!(
-            r#"{{"schema_version":2,"artifact_type":"deja_graph_node","instance_id":"i","node":{{"recording_run_id":"{member}","node_id":{id},"global_sequence":{id},"parent_id":{parent},"causal_parent_ids":[],"correlation_id":"{case}"}}}}"#
+            r#"{{"schema_version":2,"artifact_type":"deja_graph_node","instance_id":"i","node":{{"recording_run_id":"{member}","node_id":{id},"global_sequence":{id},"parent_id":{parent},"causal_parent_ids":[],"correlation_id":"{case}","sequence":{id},"span_name":"s","target":"t","level":"INFO","started_ns":1}}}}"#
         )
     }
 
@@ -3393,5 +3393,96 @@ mod tests {
             .err()
             .expect("refused");
         assert!(err.contains("manifest ends at 1"), "{err}");
+    }
+
+    /// The scoped tape equals the whole-day tape filtered by the scorer's own reader.
+    #[test]
+    fn a_scoped_tape_is_the_whole_day_tape_filtered_to_its_cases() {
+        let members = [
+            (
+                member_sealed("m0", 5, 3),
+                vec![
+                    row(Some("a"), &["db", "http_incoming"]),
+                    row(Some("b"), &["db"]),
+                    row(Some("c"), &["db", "http_incoming"]),
+                ],
+                vec![
+                    node("m0", 0, None, "a"),
+                    node("m0", 1, Some(0), "a"),
+                    node("m0", 2, None, "b"),
+                    ev("m0", 0, Some("a"), 0, "http_incoming", 0),
+                    ev("m0", 1, Some("a"), 1, "db", 1),
+                    ev("m0", 2, Some("b"), 1, "db", 2),
+                    ev("m0", 3, Some("c"), 0, "http_incoming", 2),
+                    ev("m0", 5, Some("c"), 2, "db", 2),
+                ],
+            ),
+            (
+                member_sealed("m1", 2, 1),
+                vec![
+                    row(Some("d"), &["db", "http_incoming"]),
+                    row(None, &["redis"]),
+                ],
+                vec![
+                    node("m1", 0, None, "z"),
+                    node("m1", 1, Some(0), "d"),
+                    node("m1", 2, None, "bg"),
+                    node("m1", 3, Some(2), "bg"),
+                    node("m1", 4, None, "z"),
+                    ev("m1", 0, Some("d"), 0, "http_incoming", 1),
+                    ev("m1", 1, None, 0, "redis", 3),
+                    ev("m1", 2, Some("d"), 1, "db", 1),
+                ],
+            ),
+            (
+                member_sealed("m2", 0, 1),
+                vec![row(Some("f"), &["http_incoming"])],
+                vec![
+                    node("m2", 0, None, "f"),
+                    ev("m2", 0, Some("f"), 0, "http_incoming", 0),
+                ],
+            ),
+        ];
+        let scoped = scope_day(&members, &CaseChoice::FirstAdmissible(2)).expect("scoped");
+        assert_eq!(scoped.fetched, ["m0", "m1"]);
+
+        // The whole day, written as `pull_recordings` writes it.
+        let mut renumbering = Renumbering::default();
+        let mut whole = String::new();
+        for (manifest, _, lines) in &members {
+            let mut collated = collate(&[lines.join("\n").into_bytes()]);
+            renumbering
+                .apply(&manifest.session_id, &mut collated)
+                .expect("placed");
+            for (_, _, _, line) in &collated.events {
+                whole.push_str(line);
+                whole.push('\n');
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = crate::HarnessRoot::new(dir.path()).expect("root");
+        let path = crate::scope::TapeSlot::for_write(&root, "day");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, &whole).expect("write");
+
+        let cases = ["a".to_owned(), "d".to_owned()];
+        let scope = crate::scope::RunScope::from_filter(Some(&cases));
+        let recording =
+            crate::scope::ScopedRecording::open(&root, "day", scope.clone()).expect("open");
+        let keep: std::collections::HashSet<u64> = recording
+            .graph_nodes()
+            .expect("the cases reach their roots")
+            .iter()
+            .map(|n| n.node_id)
+            .collect();
+        let expected: Vec<serde_json::Value> = whole
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a tape line"))
+            .filter(|v| match v["record_kind"].as_str() {
+                Some("boundary_event") => scope.contains(v["correlation_id"].as_str()),
+                _ => v["node_id"].as_u64().is_some_and(|n| keep.contains(&n)),
+            })
+            .collect();
+        assert_eq!(scoped.lines, expected);
     }
 }

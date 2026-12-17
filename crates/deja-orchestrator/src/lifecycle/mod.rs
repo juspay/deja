@@ -779,7 +779,7 @@ fn drive_replay(
     let total = 6;
     set_status(root, run, RunStatus::Resolving, None);
     ctx.run_state("resolving");
-    let recording_id = stage_resolve_recording(root, run, ctx, total)?;
+    let recording_id = stage_resolve_recording(root, run, ctx, total, false)?;
     // ONE scope for the whole run: the same object renders the lookup table,
     // seeds the stores, drives the kernel and scores the result, so the four
     // stages cannot disagree about which test cases this run covers.
@@ -912,6 +912,7 @@ fn stage_resolve_recording(
     run: &mut Run,
     ctx: &StoreCtx,
     total: u32,
+    own_root: bool,
 ) -> Result<String, String> {
     // A GROUP wins over a single id when both are set, and says so rather than
     // resolving one silently. Naming both is a caller that has not decided, and
@@ -962,7 +963,8 @@ fn stage_resolve_recording(
                 total,
                 &format!("fetching recording {recording_id}"),
             );
-            let choice = case_choice(run)?;
+            // A shared root keeps one write-once whole tape: a scoped re-pull would replace a tape another run is reading.
+            let choice = if own_root { case_choice(run)? } else { None };
             if !crate::scope::TapeSlot::is_materialized(root, &recording_id)
                 || !tape_holds(root, &recording_id, choice.as_ref())
             {
@@ -2062,7 +2064,8 @@ pub fn drive_replay_in_pod(
     let total = 6;
     set_status(root, run, RunStatus::Resolving, None);
     ctx.run_state("resolving");
-    let recording_id = stage_resolve_recording(root, run, ctx, total)?;
+    // The runner pod's root is its own, so its tape can be scoped to this run.
+    let recording_id = stage_resolve_recording(root, run, ctx, total, true)?;
     // ONE scope for the whole run: the same object renders the lookup table,
     // seeds the stores, drives the kernel and scores the result, so the four
     // stages cannot disagree about which test cases this run covers.
@@ -6604,7 +6607,7 @@ fn resolve_recording_from_source(
     wanted: Option<&str>,
 ) -> Result<String, String> {
     if let Some(id) = wanted {
-        if crate::scope::TapeSlot::is_materialized(root, id) {
+        if crate::scope::TapeSlot::is_materialized(root, id) && tape_holds(root, id, None) {
             eprintln!("lifecycle: recording {id} already ingested; reusing");
             return Ok(id.to_owned());
         }
