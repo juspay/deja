@@ -1105,7 +1105,7 @@ struct AdmissionStamp {
     /// Extra text for the verdict line, `None` when there is nothing a reader
     /// needs warning about. Driving fewer correlations than the recording holds
     /// is the ordinary case — a run is capped at
-    /// [`crate::scope::MAX_CORRELATIONS_PER_RUN`] — so a line here would be
+    /// [`crate::scope::max_correlations_per_run`] — so a line here would be
     /// noise on every run and would stop being read exactly when it mattered.
     line: Option<String>,
     /// The numbers, always. A reader who wants to check a verdict's denominator
@@ -1172,7 +1172,7 @@ fn admission_stamp(admission: &TapeAdmission, recording_id: &str, run: &Run) -> 
 /// An unbounded replay must not be reachable. Driving a whole session is not a
 /// choice anyone makes on purpose — the one run that did it drove 455
 /// correlations, took 439.8s and died in the scorer — so an absent filter
-/// resolves to the first [`crate::scope::MAX_CORRELATIONS_PER_RUN`] in tape
+/// resolves to the first [`crate::scope::max_correlations_per_run`] in tape
 /// order rather than to everything.
 ///
 /// The resolution is written back into `run.spec.correlation_filter`, so what

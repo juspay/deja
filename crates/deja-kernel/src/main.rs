@@ -40,19 +40,23 @@ fn run() -> Result<(), String> {
     let diff_sink_path = std::env::var("KERNEL_HTTP_DIFF_SINK")
         .map_err(|_| "KERNEL_HTTP_DIFF_SINK unset".to_string())?;
 
-    let events = load_recording(&PathBuf::from(&recording_path))
+    // Optional test-case subset (KERNEL_CORRELATION_FILTER, comma-separated
+    // correlation ids): each request is an independent test case, so driving a
+    // subset is sound — scoring scopes to the same filter.
+    let filter = parse_correlation_filter(std::env::var("KERNEL_CORRELATION_FILTER").ok());
+    let tape = load_recording(&PathBuf::from(&recording_path), filter.as_ref())
         .map_err(|e| format!("load recording: {e}"))?;
     eprintln!(
         "deja-kernel: loaded {} events from {recording_path}",
-        events.len()
+        tape.events.len()
     );
-
-    let (by_corr, uncorrelated) = group_by_correlation(events);
     eprintln!(
         "deja-kernel: {} correlations, {} uncorrelated background events",
-        by_corr.len(),
-        uncorrelated.len()
+        tape.correlations.len(),
+        tape.uncorrelated
     );
+
+    let (by_corr, _) = group_by_correlation(tape.events);
 
     let mut sink_file = fs::OpenOptions::new()
         .create(true)
@@ -98,22 +102,17 @@ fn run() -> Result<(), String> {
             .unwrap_or(u64::MAX)
     });
 
-    // Optional test-case subset (KERNEL_CORRELATION_FILTER, comma-separated
-    // correlation ids): each request is an independent test case, so driving a
-    // subset is sound — scoring scopes to the same filter. Logged loudly: a
-    // silently narrowed drive-list would read as full coverage.
-    if let Some(filter) = parse_correlation_filter(std::env::var("KERNEL_CORRELATION_FILTER").ok())
-    {
-        let before = ordered.len();
-        ordered.retain(|(cid, _)| filter.contains(*cid));
+    // Logged loudly: a silently narrowed drive-list would read as full coverage.
+    if let Some(filter) = &filter {
+        let before = tape.correlations.len();
         eprintln!(
             "deja-kernel: correlation filter ({} id(s)): driving {} of {before} correlations ({} filtered out)",
             filter.len(),
             ordered.len(),
             before - ordered.len(),
         );
-        for want in &filter {
-            if !by_corr.contains_key(want) {
+        for want in filter {
+            if !tape.correlations.contains(want) {
                 eprintln!("deja-kernel: WARNING filter correlation {want} is not in the recording");
             }
         }
@@ -273,10 +272,34 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn load_recording(path: &PathBuf) -> std::io::Result<Vec<BoundaryEvent>> {
+/// The in-scope events of a tape, and counts of what was read but not kept.
+struct Tape {
+    events: Vec<BoundaryEvent>,
+    /// Every correlation on the tape, in scope or not.
+    correlations: std::collections::HashSet<String>,
+    uncorrelated: usize,
+}
+
+/// The two fields routing needs; the rest of an out-of-scope line is never built.
+#[derive(serde::Deserialize)]
+struct LineHead {
+    #[serde(default)]
+    record_kind: Option<String>,
+    #[serde(default)]
+    correlation_id: Option<serde_json::Value>,
+}
+
+/// Read the tape, keeping only the events of `filter`'s correlations (all of
+/// them when there is no filter). Out-of-scope events are read for two fields and never built.
+fn load_recording(
+    path: &PathBuf,
+    filter: Option<&std::collections::BTreeSet<String>>,
+) -> std::io::Result<Tape> {
     let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut events = Vec::new();
+    let mut correlations = std::collections::HashSet::new();
+    let mut uncorrelated = 0usize;
     let mut graph_nodes = 0usize;
     for line in reader.lines() {
         let line = line?;
@@ -287,20 +310,37 @@ fn load_recording(path: &PathBuf) -> std::io::Result<Vec<BoundaryEvent>> {
         // events deserialize with the tag beside their flat fields (serde
         // ignores the extra key); graph nodes ride the same stream but are
         // not driveable, so they skip silently.
-        let value = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(value) => value,
+        let head = match serde_json::from_str::<LineHead>(&line) {
+            Ok(head) => head,
             Err(err) => {
                 eprintln!("deja-kernel: skipping unparseable line: {err}");
                 continue;
             }
         };
-        match value.get("record_kind").and_then(|k| k.as_str()) {
-            Some("boundary_event") => match serde_json::from_value::<BoundaryEvent>(value) {
-                Ok(ev) => events.push(ev),
-                Err(err) => {
-                    eprintln!("deja-kernel: skipping unparseable boundary_event: {err}");
+        match head.record_kind.as_deref() {
+            Some("boundary_event") => {
+                match head.correlation_id {
+                    // Never driven, so counted rather than kept.
+                    None => {
+                        uncorrelated += 1;
+                        continue;
+                    }
+                    Some(serde_json::Value::String(id)) => {
+                        let skip = filter.is_some_and(|f| !f.contains(&id));
+                        correlations.insert(id);
+                        if skip {
+                            continue;
+                        }
+                    }
+                    Some(_) => {}
                 }
-            },
+                match serde_json::from_str::<BoundaryEvent>(&line) {
+                    Ok(ev) => events.push(ev),
+                    Err(err) => {
+                        eprintln!("deja-kernel: skipping unparseable boundary_event: {err}");
+                    }
+                }
+            }
             Some("graph_node") => graph_nodes += 1,
             other => {
                 eprintln!("deja-kernel: skipping line with record_kind {other:?}");
@@ -310,7 +350,11 @@ fn load_recording(path: &PathBuf) -> std::io::Result<Vec<BoundaryEvent>> {
     if graph_nodes > 0 {
         eprintln!("deja-kernel: skipped {graph_nodes} graph_node record(s) riding the tape");
     }
-    Ok(events)
+    Ok(Tape {
+        events,
+        correlations,
+        uncorrelated,
+    })
 }
 
 fn drive(
@@ -500,6 +544,77 @@ fn parse_correlation_filter(raw: Option<String>) -> Option<std::collections::BTr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tape_line(seq: u64, correlation: Option<&str>) -> String {
+        serde_json::json!({
+            "record_kind": "boundary_event",
+            "global_sequence": seq,
+            "request_sequence": seq,
+            "correlation_id": correlation,
+            "timestamp_ns": 0,
+            "boundary": "db",
+            "trait_name": "T",
+            "method_name": "m",
+            "call_file": "x.rs",
+            "call_line": 1,
+            "call_column": 0,
+            "request": null,
+            "args": {},
+            "response": null,
+            "result": "v",
+            "is_error": false,
+            "duration_us": 0,
+            "event_schema_version": deja::CURRENT_EVENT_SCHEMA_VERSION,
+            "provenance": "recorded",
+            "recon": "lossless",
+            "replay_strategy": "substitute",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn load_keeps_only_the_filtered_cases_and_counts_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let lines = [
+            tape_line(0, Some("c-1")),
+            tape_line(1, Some("c-2")),
+            tape_line(2, None),
+            r#"{"record_kind":"graph_node","node_id":1}"#.to_owned(),
+            tape_line(3, Some("c-1")),
+        ];
+        fs::write(&path, lines.join("\n")).expect("write tape");
+
+        let filter = parse_correlation_filter(Some("c-1,c-9".into()));
+        let tape = load_recording(&path, filter.as_ref()).expect("load");
+        let kept: Vec<_> = tape
+            .events
+            .iter()
+            .map(|e| e.correlation_id.as_deref())
+            .collect();
+        assert_eq!(
+            kept,
+            [Some("c-1"), Some("c-1")],
+            "only the filtered case is kept"
+        );
+        assert_eq!(tape.correlations.len(), 2, "out-of-scope cases still count");
+        assert!(
+            !tape.correlations.contains("c-9"),
+            "a missing id is detectable"
+        );
+        assert_eq!(
+            tape.uncorrelated, 1,
+            "uncorrelated events are counted, not kept"
+        );
+
+        let whole = load_recording(&path, None).expect("load");
+        assert_eq!(
+            whole.events.len(),
+            3,
+            "no filter keeps every correlated event"
+        );
+        assert_eq!(whole.uncorrelated, 1);
+    }
 
     #[test]
     fn correlation_filter_blank_means_no_filter() {

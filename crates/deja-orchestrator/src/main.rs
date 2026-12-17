@@ -2038,7 +2038,7 @@ struct CorrelationsQuery {
 ///
 /// Rows are in TAPE ORDER — each correlation's first appearance — and paging
 /// never reorders them. That matters beyond presentation: a run that names no
-/// correlations drives the first [`deja_orchestrator::scope::MAX_CORRELATIONS_PER_RUN`]
+/// correlations drives the first [`deja_orchestrator::scope::max_correlations_per_run`]
 /// in this same order, so the head of page zero IS what such a run will drive.
 /// Any other default ordering here would show one set and run another.
 async fn v1_recording_correlations(
@@ -2137,7 +2137,7 @@ async fn v1_recording_correlations(
                 // "showing 100 of 455" needs the 455 to stay the recording's.
                 "total": cases.len(),
                 "matched": matched.len(),
-                "max_per_run": deja_orchestrator::scope::MAX_CORRELATIONS_PER_RUN,
+                "max_per_run": deja_orchestrator::scope::max_correlations_per_run(),
                 "offset": offset,
                 "limit": limit,
                 "correlations": page,
@@ -2166,7 +2166,7 @@ async fn v1_recording_correlations(
                 // many correlations it holds is unknown rather than none.
                 "total": total,
                 "matched": serde_json::Value::Null,
-                "max_per_run": deja_orchestrator::scope::MAX_CORRELATIONS_PER_RUN,
+                "max_per_run": deja_orchestrator::scope::max_correlations_per_run(),
                 "offset": offset,
                 "limit": limit,
                 "correlations": serde_json::Value::Null,
@@ -2187,7 +2187,7 @@ async fn v1_recording_correlations(
             // was sealed as one holding nothing.
             "total": correlations,
             "matched": serde_json::Value::Null,
-            "max_per_run": deja_orchestrator::scope::MAX_CORRELATIONS_PER_RUN,
+            "max_per_run": deja_orchestrator::scope::max_correlations_per_run(),
             "cases": Vec::<serde_json::Value>::new(),
             "note": "sealed before the correlation index existed: the manifest knows how many \
                      correlations the seal covered but not which",

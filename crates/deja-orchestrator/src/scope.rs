@@ -31,7 +31,7 @@ use deja_forest::{root_for, RootResolution};
 
 use crate::{HarnessRoot, Run, RunSpec};
 
-/// The most correlations one replay run drives.
+/// The default for [`max_correlations_per_run`].
 ///
 /// Seeding is LINEAR in correlations — 362.5s for 455 (~0.8 s/correlation) and
 /// 3.8s for 3 (1.27 s/correlation) — so 100 costs roughly 80 seconds of seeding,
@@ -43,7 +43,24 @@ use crate::{HarnessRoot, Run, RunSpec};
 /// than to everything.
 pub const MAX_CORRELATIONS_PER_RUN: usize = 100;
 
-/// Refuse an explicit filter larger than [`MAX_CORRELATIONS_PER_RUN`].
+/// Overrides [`MAX_CORRELATIONS_PER_RUN`] with a positive count; the orchestrator forwards its value to the runner pod.
+///
+/// The lookup table grows with it and its byte budget is the real bound: 500 cases of a 64-member day rendered a 169 MB table, over the 72.3 MB default.
+pub const MAX_CORRELATIONS_PER_RUN_ENV: &str = "DEJA_MAX_CORRELATIONS_PER_RUN";
+
+/// The most correlations one replay run drives.
+pub fn max_correlations_per_run() -> usize {
+    max_correlations_from(std::env::var(MAX_CORRELATIONS_PER_RUN_ENV).ok().as_deref())
+}
+
+/// Unset, unparseable or zero keeps the default.
+fn max_correlations_from(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_CORRELATIONS_PER_RUN)
+}
+
+/// Refuse an explicit filter larger than [`max_correlations_per_run`].
 ///
 /// A caller that names 400 correlations is asking for something this harness
 /// will not do, and the wrong answer is to drive 100 of them: the run would
@@ -52,15 +69,16 @@ pub const MAX_CORRELATIONS_PER_RUN: usize = 100;
 /// cap applies to the NORMALIZED set — blank and duplicate ids are not names of
 /// test cases and must not count against a caller.
 pub fn check_requested_correlations(requested: Option<&[String]>) -> Result<(), String> {
+    let max = max_correlations_per_run();
     if let Some(ids) = RunScope::from_filter(requested).ids() {
-        if ids.len() > MAX_CORRELATIONS_PER_RUN {
+        if ids.len() > max {
             return Err(format!(
                 "correlation_filter names {} correlations; one run drives at most {}. \
                  Split this into {} runs — driving a subset under one run id would score \
                  the correlations it skipped as though they had passed.",
                 ids.len(),
-                MAX_CORRELATIONS_PER_RUN,
-                ids.len().div_ceil(MAX_CORRELATIONS_PER_RUN),
+                max,
+                ids.len().div_ceil(max),
             ));
         }
     }
@@ -71,7 +89,7 @@ pub fn check_requested_correlations(requested: Option<&[String]>) -> Result<(), 
 ///
 /// An absent or blank filter is not "drive everything" for a replay run: it is
 /// "the caller did not choose", and the answer is the first
-/// [`MAX_CORRELATIONS_PER_RUN`] in TAPE ORDER — the earliest requests in the
+/// [`max_correlations_per_run`] in TAPE ORDER — the earliest requests in the
 /// recording. That is deterministic and explainable ("the first 100 requests of
 /// the session"), and it is a real default rather than a refusal.
 ///
@@ -94,7 +112,7 @@ pub fn resolve_run_correlations(
         Some(ids) => Ok(ids.iter().cloned().collect()),
         None => Ok(tape_order
             .iter()
-            .take(MAX_CORRELATIONS_PER_RUN)
+            .take(max_correlations_per_run())
             .cloned()
             .collect()),
     }
@@ -844,6 +862,19 @@ mod tests {
             "replay_strategy": "substitute",
             "graph_node_id": graph_node_id,
         })
+    }
+
+    #[test]
+    fn the_run_cap_is_configurable_and_defaults_to_100() {
+        assert_eq!(max_correlations_from(None), MAX_CORRELATIONS_PER_RUN);
+        assert_eq!(max_correlations_from(Some(" 500 ")), 500);
+        for ignored in ["", "0", "-3", "many"] {
+            assert_eq!(
+                max_correlations_from(Some(ignored)),
+                MAX_CORRELATIONS_PER_RUN,
+                "{ignored:?} keeps the default"
+            );
+        }
     }
 
     #[test]
