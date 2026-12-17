@@ -111,6 +111,9 @@ pub struct IngestReport {
     /// whose numbering is already the tape's and is written untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renumbered: Vec<StreamRenumbering>,
+    /// Set when the pull wrote only a run's cases; see [`pull_recordings_scoped`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<PullScope>,
 }
 
 /// The seal one member of a pull was read from.
@@ -142,6 +145,7 @@ impl IngestReport {
     /// false here means the ingest grew a silent exit.
     pub fn balances(&self) -> bool {
         self.events_out
+            + self.out_of_scope()
             + self.duplicates_dropped
             + self.markers_dropped
             + self.non_envelope_dropped
@@ -168,6 +172,7 @@ impl IngestReport {
                     " — UNACCOUNTED: {} line(s) left the ingest without being counted",
                     self.lines_in as i64
                         - (self.events_out
+                            + self.out_of_scope()
                             + self.duplicates_dropped
                             + self.markers_dropped
                             + self.non_envelope_dropped
@@ -175,6 +180,13 @@ impl IngestReport {
                 )
             }
         )
+    }
+
+    /// Lines a scoped pull read and left off the tape.
+    fn out_of_scope(&self) -> usize {
+        self.scope
+            .as_ref()
+            .map_or(0, |s| s.events_out_of_scope + s.graph_nodes_out_of_scope)
     }
 
     /// Print everything this ingest established, exclusions BY NAME.
@@ -188,6 +200,19 @@ impl IngestReport {
         eprintln!("{}", self.delivery.describe());
         if !self.renumbered.is_empty() {
             eprintln!("{}", describe_renumbering(&self.renumbered));
+        }
+        if let Some(scope) = &self.scope {
+            eprintln!(
+                "ingest: scoped to {} ({} case(s) written) from {} of {} member(s); the day holds \
+                 {} correlation(s), {} event(s), {} graph node(s)",
+                scope.choice,
+                scope.cases_written,
+                scope.members_read,
+                scope.members_in_day,
+                scope.correlations_in_day,
+                scope.events_in_day,
+                scope.graph_nodes_in_day
+            );
         }
         for line in self.delivery.describe_exclusions() {
             eprintln!("ingest: EXCLUDED {line}");
@@ -1065,6 +1090,7 @@ impl PullTally {
             // admitted loss.
             delivery: certify(self.per_correlation, self.markers),
             renumbered: self.renumbering.into_report(),
+            scope: None,
         }
     }
 }
@@ -1198,6 +1224,436 @@ pub fn pull_recordings(
     );
     report.report();
     Ok((report, manifests))
+}
+
+/// Which cases a scoped pull writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseChoice {
+    /// The run's own list, admissible or not; the lifecycle refuses those that are not, by name.
+    Named(std::collections::BTreeSet<String>),
+    /// The first N admissible cases in tape order.
+    FirstAdmissible(usize),
+}
+
+impl CaseChoice {
+    /// The key a scoped tape is written under and reused by.
+    pub fn key(&self) -> String {
+        match self {
+            CaseChoice::Named(ids) => {
+                format!(
+                    "named:{}",
+                    ids.iter().cloned().collect::<Vec<_>>().join(",")
+                )
+            }
+            CaseChoice::FirstAdmissible(n) => format!("first-admissible:{n}"),
+        }
+    }
+}
+
+/// What a scoped pull left out, beside the whole day's totals from its manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PullScope {
+    /// [`CaseChoice::key`] of the cases this tape was written for.
+    pub choice: String,
+    pub cases_written: usize,
+    pub members_in_day: usize,
+    pub members_read: usize,
+    pub correlations_in_day: usize,
+    pub events_in_day: usize,
+    pub graph_nodes_in_day: usize,
+    /// Lines of read members left off the tape: other cases' events and nodes.
+    pub events_out_of_scope: usize,
+    pub graph_nodes_out_of_scope: usize,
+}
+
+/// Pull only the members holding a run's cases and write only those; `None` when the day cannot be scoped.
+pub fn pull_recordings_scoped(
+    cfg: &S3Config,
+    recording_ids: &[&str],
+    dest: &Path,
+    choice: &CaseChoice,
+) -> Result<Option<(IngestReport, Vec<deja_compactor::SessionManifest>)>, String> {
+    let ids: Vec<String> = recording_ids.iter().map(|id| (*id).to_owned()).collect();
+    let mut manifests = Vec::with_capacity(ids.len());
+    for (id, manifest) in ids.iter().zip(deja_compactor::read_manifests(cfg, &ids)?) {
+        manifests.push(manifest?.ok_or_else(|| {
+            format!(
+                "{id} is part of this selection but is not sealed yet; a replay must not seal it"
+            )
+        })?);
+    }
+    if let Some(m) = manifests.iter().find(|m| m.instances.len() > 1) {
+        eprintln!(
+            "ingest: {} has {} producer instances; pulling the whole day",
+            m.session_id,
+            m.instances.len()
+        );
+        return Ok(None);
+    }
+    let mut indexes = Vec::with_capacity(manifests.len());
+    for (m, index) in manifests
+        .iter()
+        .zip(deja_compactor::read_correlation_indexes(cfg, &manifests)?)
+    {
+        match index? {
+            Some(rows) => indexes.push(rows),
+            None => {
+                eprintln!(
+                    "ingest: {} was sealed without a correlation index; pulling the whole day",
+                    m.session_id
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let partial = dest.with_extension("jsonl.partial");
+    let fetch = |m: &deja_compactor::SessionManifest| deja_compactor::fetch_session_parts(cfg, m);
+    match write_scoped(&manifests, &indexes, &partial, choice, fetch)? {
+        Some(report) => {
+            std::fs::rename(&partial, dest)
+                .map_err(|e| format!("rename {} -> {}: {e}", partial.display(), dest.display()))?;
+            report.report();
+            Ok(Some((report, manifests)))
+        }
+        None => {
+            let _ = std::fs::remove_file(&partial);
+            Ok(None)
+        }
+    }
+}
+
+/// Whether an index row shows the ingress half of admission, or cannot rule it out.
+fn may_be_admissible(row: &CorrelationSummary) -> bool {
+    row.boundaries_truncated
+        || row.boundaries.iter().any(|b| b == BOUNDARY_HTTP_INCOMING)
+        || row.roles.iter().any(|r| r == deja::ROLE_INGRESS)
+}
+
+fn write_scoped(
+    manifests: &[deja_compactor::SessionManifest],
+    indexes: &[Vec<CorrelationSummary>],
+    partial: &Path,
+    choice: &CaseChoice,
+    fetch: impl Fn(&deja_compactor::SessionManifest) -> Result<deja_compactor::FetchedParts, String>,
+) -> Result<Option<IngestReport>, String> {
+    if let Some(parent) = partial.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(partial).map_err(|e| format!("create {}: {e}", partial.display()))?,
+    );
+    let mut tally = PullTally::default();
+    let mut examined: std::collections::BTreeMap<String, CorrelationTrace> = Default::default();
+    let mut scope = PullScope {
+        choice: choice.key(),
+        members_in_day: manifests.len(),
+        ..Default::default()
+    };
+    let mut read: Vec<String> = Vec::new();
+    let mut read_manifests: Vec<deja_compactor::SessionManifest> = Vec::new();
+    let mut remaining = match choice {
+        CaseChoice::FirstAdmissible(n) => *n,
+        CaseChoice::Named(_) => 0,
+    };
+    // Event offsets come from every member's manifest, so a case's sequences do not depend on what else was pulled.
+    let mut event_start = 0u64;
+    let mut next_node = 0u64;
+    for (manifest, rows) in manifests.iter().zip(indexes) {
+        let member = manifest.session_id.as_str();
+        let event_end = manifest
+            .instances
+            .iter()
+            .map(|i| i.gseq_max + 1)
+            .max()
+            .unwrap_or(0);
+        let event_offset = event_start;
+        event_start += event_end;
+        scope.correlations_in_day += manifest.counts.correlations;
+        scope.events_in_day += manifest.counts.events;
+        scope.graph_nodes_in_day += manifest.counts.graph_nodes;
+        tally.landing_objects += manifest.counts.landing_objects;
+        tally.correlations += manifest.counts.correlations;
+        tally.duplicates_dropped += manifest.counts.duplicates_dropped;
+
+        let has_ambient = rows.iter().any(|r| r.correlation_id.is_none());
+        let consider: Vec<String> = match choice {
+            CaseChoice::Named(ids) => rows
+                .iter()
+                .filter_map(|r| r.correlation_id.clone())
+                .filter(|id| ids.contains(id))
+                .collect(),
+            // Every case of a member worth reading, so one passed over is named as excluded.
+            CaseChoice::FirstAdmissible(_)
+                if remaining > 0 && rows.iter().any(may_be_admissible) =>
+            {
+                rows.iter()
+                    .filter_map(|r| r.correlation_id.clone())
+                    .collect()
+            }
+            CaseChoice::FirstAdmissible(_) => Vec::new(),
+        };
+        if consider.is_empty() && !has_ambient {
+            continue;
+        }
+
+        let parts = fetch(manifest)?;
+        let considered: std::collections::BTreeSet<&str> =
+            consider.iter().map(String::as_str).collect();
+        let scan = scan_member(&parts, &considered)?;
+        if scan.streams.iter().any(|s| s != member) {
+            eprintln!(
+                "ingest: {member} carries producer stream(s) {:?}, not one named for it; pulling \
+                 the whole day",
+                scan.streams
+            );
+            return Ok(None);
+        }
+        if scan.event_end > event_end {
+            return Err(format!(
+                "{member}: an event sequence reaches {} but its manifest ends at {event_end}",
+                scan.event_end
+            ));
+        }
+        let mut written: std::collections::BTreeSet<String> = Default::default();
+        for id in consider {
+            if matches!(choice, CaseChoice::FirstAdmissible(_)) && remaining == 0 {
+                break;
+            }
+            let trace = scan.traces.get(&id).cloned().unwrap_or_default();
+            let admitted = certify(
+                std::iter::once((id.clone(), trace.clone())).collect(),
+                MarkerLedger::default(),
+            )
+            .correlations_admitted
+                == 1;
+            examined.insert(id.clone(), trace);
+            if admitted || matches!(choice, CaseChoice::Named(_)) {
+                remaining = remaining.saturating_sub(1);
+                written.insert(id);
+            }
+        }
+        let keep_nodes = scan.kept_nodes(&written);
+
+        // Second pass: only the kept lines, through the same collate as a whole pull.
+        let mut chunk: Vec<u8> = Vec::new();
+        parts.for_each_line(|line| {
+            match keep_line(line, &written, &keep_nodes) {
+                Keep::Yes => {
+                    chunk.extend_from_slice(line.as_bytes());
+                    chunk.push(b'\n');
+                }
+                Keep::OtherEvent => scope.events_out_of_scope += 1,
+                Keep::OtherNode => scope.graph_nodes_out_of_scope += 1,
+            }
+            Ok(())
+        })?;
+        drop(parts);
+        let collated = collate(&[chunk]);
+        let stream = StreamRenumbering {
+            recording_run_id: member.to_owned(),
+            event_offset,
+            node_offset: next_node,
+            events: 0,
+            graph_nodes: 0,
+        };
+        next_node += scan.node_end;
+        for (_, kind, _, raw) in &collated.events {
+            let line = if stream.event_offset == 0 && stream.node_offset == 0 {
+                None
+            } else {
+                renumber_record(raw, kind, &stream)
+            };
+            out.write_all(line.as_deref().unwrap_or(raw).as_bytes())
+                .and_then(|_| out.write_all(b"\n"))
+                .map_err(|e| format!("write {}: {e}", partial.display()))?;
+        }
+        tally.renumbering.streams.insert(
+            member.to_owned(),
+            StreamRenumbering {
+                events: scan.events,
+                graph_nodes: scan.nodes,
+                ..stream
+            },
+        );
+        scope.cases_written += written.len();
+        // Counts already taken from the manifest above.
+        let counts = deja_compactor::Counts {
+            landing_objects: 0,
+            correlations: 0,
+            duplicates_dropped: 0,
+            ..manifest.counts.clone()
+        };
+        tally.absorb(&counts, collated);
+        read.push(member.to_owned());
+        read_manifests.push(manifest.clone());
+    }
+    out.flush().map_err(|e| format!("flush: {e}"))?;
+    if let CaseChoice::FirstAdmissible(n) = choice {
+        if remaining > 0 {
+            eprintln!(
+                "ingest: the day holds {} admissible case(s), fewer than the {n} asked for",
+                n - remaining
+            );
+        }
+    }
+
+    scope.members_read = read.len();
+    tally.lines_in += scope.events_out_of_scope + scope.graph_nodes_out_of_scope;
+    tally.per_correlation = examined;
+    let streams = std::mem::take(&mut tally.renumbering.streams);
+    let mut report = tally.finish(read, &read_manifests);
+    report.renumbered = streams.into_values().collect();
+    report.scope = Some(scope);
+    Ok(Some(report))
+}
+
+/// What the first pass over one member establishes.
+#[derive(Default)]
+struct MemberScan {
+    /// Traces of the considered cases only.
+    traces: std::collections::BTreeMap<String, CorrelationTrace>,
+    /// Graph anchors per considered case: its events' nodes and nodes stating it.
+    anchors: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
+    /// Nodes named by uncorrelated events, which every scope holds.
+    ambient_anchors: std::collections::BTreeSet<u64>,
+    parent_of: std::collections::HashMap<u64, Option<u64>>,
+    streams: std::collections::BTreeSet<String>,
+    events: usize,
+    nodes: usize,
+    /// One past the highest event sequence and node id, as [`Renumbering`] reads them.
+    event_end: u64,
+    node_end: u64,
+}
+
+/// The fields of a record the scoped pull reads.
+#[derive(serde::Deserialize)]
+struct ScopeProbe {
+    #[serde(default)]
+    recording_run_id: Option<String>,
+    #[serde(default)]
+    global_sequence: u64,
+    #[serde(default)]
+    correlation_id: Option<String>,
+    #[serde(default)]
+    request_sequence: u64,
+    #[serde(default)]
+    boundary: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "crate::scope::de_opt_u64")]
+    graph_node_id: Option<u64>,
+    #[serde(default, deserialize_with = "crate::scope::de_opt_u64")]
+    node_id: Option<u64>,
+    #[serde(default, deserialize_with = "crate::scope::de_opt_u64")]
+    parent_id: Option<u64>,
+}
+
+/// The kind and probed payload of an envelope line; `None` for anything collate drops.
+fn probe_line(line: &str) -> Option<(&'static str, ScopeProbe)> {
+    let envelope = serde_json::from_str::<EnvelopeProbe>(line).ok()?;
+    if envelope.is_marker() {
+        return None;
+    }
+    let (kind, payload) = envelope.payload()?;
+    Some((kind, serde_json::from_str(payload.get()).ok()?))
+}
+
+fn scan_member(
+    parts: &deja_compactor::FetchedParts,
+    considered: &std::collections::BTreeSet<&str>,
+) -> Result<MemberScan, String> {
+    let mut scan = MemberScan::default();
+    parts.for_each_line(|line| {
+        let Some((kind, p)) = probe_line(line) else {
+            return Ok(());
+        };
+        scan.streams
+            .insert(p.recording_run_id.clone().unwrap_or_default());
+        let case = p
+            .correlation_id
+            .as_deref()
+            .filter(|c| considered.contains(c));
+        if kind == "boundary_event" {
+            scan.events += 1;
+            scan.event_end = scan.event_end.max(p.global_sequence + 1);
+            match (&p.correlation_id, case) {
+                (None, _) => scan.ambient_anchors.extend(p.graph_node_id),
+                (Some(_), Some(case)) => {
+                    let trace = scan.traces.entry(case.to_owned()).or_default();
+                    trace.seq.push((p.request_sequence, p.global_sequence));
+                    trace.has_ingress |= p.role.as_deref() == Some(deja::ROLE_INGRESS)
+                        || p.boundary == BOUNDARY_HTTP_INCOMING;
+                    scan.anchors
+                        .entry(case.to_owned())
+                        .or_default()
+                        .extend(p.graph_node_id);
+                }
+                (Some(_), None) => {}
+            }
+        } else {
+            let node_id = p.node_id.unwrap_or_default();
+            scan.nodes += 1;
+            scan.node_end = scan.node_end.max(node_id + 1).max(p.global_sequence + 1);
+            scan.parent_of.insert(node_id, p.parent_id);
+            if let Some(case) = case {
+                scan.anchors
+                    .entry(case.to_owned())
+                    .or_default()
+                    .insert(node_id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(scan)
+}
+
+impl MemberScan {
+    /// Every node under a root the written cases or ambient events reach, as `ScopedRecording::graph_nodes` keeps them.
+    fn kept_nodes(
+        &self,
+        written: &std::collections::BTreeSet<String>,
+    ) -> std::collections::HashSet<u64> {
+        use deja_forest::{root_for, RootResolution};
+        let mut memo = std::collections::HashMap::new();
+        let mut root = |node: u64| match root_for(node, &self.parent_of, &mut memo) {
+            RootResolution::Root(r) | RootResolution::Cycle { root: r, .. } => Some(r),
+            RootResolution::Missing => None,
+        };
+        let roots: std::collections::BTreeSet<u64> = self
+            .ambient_anchors
+            .iter()
+            .chain(written.iter().filter_map(|c| self.anchors.get(c)).flatten())
+            .filter_map(|a| root(*a))
+            .collect();
+        self.parent_of
+            .keys()
+            .copied()
+            .filter(|n| root(*n).is_some_and(|r| roots.contains(&r)))
+            .collect()
+    }
+}
+
+enum Keep {
+    Yes,
+    OtherEvent,
+    OtherNode,
+}
+
+/// Uncorrelated events are in every scope; lines collate cannot read are kept so it counts them.
+fn keep_line(
+    line: &str,
+    written: &std::collections::BTreeSet<String>,
+    keep_nodes: &std::collections::HashSet<u64>,
+) -> Keep {
+    match probe_line(line) {
+        None => Keep::Yes,
+        Some(("boundary_event", p)) => match p.correlation_id {
+            Some(c) if !written.contains(&c) => Keep::OtherEvent,
+            _ => Keep::Yes,
+        },
+        Some((_, p)) if keep_nodes.contains(&p.node_id.unwrap_or_default()) => Keep::Yes,
+        Some(_) => Keep::OtherNode,
+    }
 }
 
 /// Sessions discovered in a prefix scan: `(session_id, envelope line count)`,
@@ -1380,6 +1836,7 @@ pub fn pull_recording_from_prefix(
         unparseable_dropped: collated.drops.unparseable,
         delivery: certify(collated.per_correlation, collated.markers),
         renumbered: renumbering.into_report(),
+        scope: None,
     };
     report.report();
     Ok((report, resolved, seen))
@@ -1889,6 +2346,7 @@ mod tests {
             unparseable_dropped: drops.unparseable,
             delivery: DeliveryCertificate::default(),
             renumbered: Vec::new(),
+            scope: None,
         };
         assert!(report.balances(), "{}", report.accounting());
         assert!(!report.accounting().contains("UNACCOUNTED"));
@@ -1919,6 +2377,7 @@ mod tests {
             unparseable_dropped: 0,
             delivery: DeliveryCertificate::default(),
             renumbered: Vec::new(),
+            scope: None,
         };
         let json = serde_json::to_value(&report).expect("the report serialises");
         assert_eq!(
@@ -1952,6 +2411,7 @@ mod tests {
             unparseable_dropped: 0,
             delivery: DeliveryCertificate::default(),
             renumbered: Vec::new(),
+            scope: None,
         };
         assert!(!report.balances());
         assert!(report.accounting().contains("UNACCOUNTED: 97309"));
@@ -2652,5 +3112,286 @@ mod tests {
         assert_eq!(drops.duplicates, 0);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].0.as_deref(), Some("r1")); // sorted by (rid, gseq, kind)
+    }
+
+    // -- scoped pull ------------------------------------------------------------
+
+    fn ev(
+        member: &str,
+        gseq: u64,
+        case: Option<&str>,
+        rseq: u64,
+        boundary: &str,
+        node: u64,
+    ) -> String {
+        let case = case.map_or("null".to_owned(), |c| format!("\"{c}\""));
+        format!(
+            r#"{{"schema_version":2,"artifact_type":"deja_artifact_record","instance_id":"i","event":{{"recording_run_id":"{member}","global_sequence":{gseq},"correlation_id":{case},"request_sequence":{rseq},"boundary":"{boundary}","graph_node_id":{node}}}}}"#
+        )
+    }
+
+    fn node(member: &str, id: u64, parent: Option<u64>, case: &str) -> String {
+        let parent = parent.map_or("null".to_owned(), |p| p.to_string());
+        format!(
+            r#"{{"schema_version":2,"artifact_type":"deja_graph_node","instance_id":"i","node":{{"recording_run_id":"{member}","node_id":{id},"global_sequence":{id},"parent_id":{parent},"causal_parent_ids":[],"correlation_id":"{case}"}}}}"#
+        )
+    }
+
+    fn row(case: Option<&str>, boundaries: &[&str]) -> CorrelationSummary {
+        CorrelationSummary {
+            correlation_id: case.map(str::to_owned),
+            events: 1,
+            gseq_min: 0,
+            gseq_max: 0,
+            boundaries: boundaries.iter().map(|b| (*b).to_owned()).collect(),
+            roles: Vec::new(),
+            boundaries_truncated: false,
+        }
+    }
+
+    /// A sealed member with one instance whose sequences end at `gseq_max`.
+    fn member_sealed(
+        id: &str,
+        gseq_max: u64,
+        correlations: usize,
+    ) -> deja_compactor::SessionManifest {
+        serde_json::from_value(serde_json::json!({
+            "manifest_version": 1, "session_id": id, "status": "sealed", "seal_id": id,
+            "capture_mode": "session", "envelope_schema_versions": [2],
+            "event_schema_versions": [10], "code": [],
+            "instances": [{"instance_id": "i", "gseq_min": 0, "gseq_max": gseq_max,
+                           "events": 1, "gaps": [], "duplicates_dropped": 0}],
+            "counts": {"landing_objects": 1, "lines_in": 1, "events": 1,
+                       "duplicates_dropped": 0, "correlations": correlations, "graph_nodes": 1},
+            "data_parts": [], "created_unix_ms": 1
+        }))
+        .expect("a well-formed manifest")
+    }
+
+    struct Scoped {
+        report: Option<IngestReport>,
+        lines: Vec<serde_json::Value>,
+        fetched: Vec<String>,
+    }
+
+    fn scope_day(
+        members: &[(
+            deja_compactor::SessionManifest,
+            Vec<CorrelationSummary>,
+            Vec<String>,
+        )],
+        choice: &CaseChoice,
+    ) -> Result<Scoped, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let fetched = std::cell::RefCell::new(Vec::new());
+        let manifests: Vec<_> = members.iter().map(|(m, _, _)| m.clone()).collect();
+        let indexes: Vec<_> = members.iter().map(|(_, r, _)| r.clone()).collect();
+        let report = write_scoped(&manifests, &indexes, &path, choice, |m| {
+            fetched.borrow_mut().push(m.session_id.clone());
+            let (_, _, lines) = members
+                .iter()
+                .find(|(x, _, _)| x.session_id == m.session_id)
+                .expect("a member of the day");
+            Ok(deja_compactor::FetchedParts::from_parts(vec![(
+                "part-00000.ndjsonl".to_owned(),
+                lines.join("\n").into_bytes(),
+            )]))
+        })?;
+        let lines = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a tape line"))
+            .collect();
+        Ok(Scoped {
+            report,
+            lines,
+            fetched: fetched.into_inner(),
+        })
+    }
+
+    fn cases_on(lines: &[serde_json::Value]) -> Vec<(Option<&str>, u64)> {
+        lines
+            .iter()
+            .filter(|l| l["record_kind"] == "boundary_event")
+            .map(|l| {
+                (
+                    l["correlation_id"].as_str(),
+                    l["global_sequence"].as_u64().unwrap_or(u64::MAX),
+                )
+            })
+            .collect()
+    }
+
+    /// The first admissible cases from the members holding them, placed at the day's own sequences.
+    #[test]
+    fn a_scoped_pull_writes_the_first_admissible_cases_at_whole_day_sequences() {
+        let m0 = (
+            member_sealed("m0", 5, 3),
+            vec![
+                row(Some("a"), &["db", "http_incoming"]),
+                row(Some("b"), &["db"]),
+                row(Some("c"), &["db", "http_incoming"]),
+            ],
+            vec![
+                node("m0", 0, None, "a"),
+                ev("m0", 0, Some("a"), 0, "http_incoming", 0),
+                node("m0", 1, Some(0), "a"),
+                ev("m0", 1, Some("a"), 1, "db", 1),
+                node("m0", 2, None, "b"),
+                ev("m0", 2, Some("b"), 1, "db", 2),
+                ev("m0", 3, Some("c"), 0, "http_incoming", 2),
+                // c's request_sequence 1 (gseq 4) never arrived.
+                ev("m0", 5, Some("c"), 2, "db", 2),
+            ],
+        );
+        let m1 = (
+            member_sealed("m1", 1, 1),
+            vec![row(Some("d"), &["db", "http_incoming"])],
+            vec![
+                node("m1", 0, None, "d"),
+                ev("m1", 0, Some("d"), 0, "http_incoming", 0),
+                ev("m1", 1, Some("d"), 1, "db", 0),
+            ],
+        );
+        let m2 = (
+            member_sealed("m2", 0, 1),
+            vec![row(Some("e"), &["http_incoming"])],
+            vec![],
+        );
+        let out = scope_day(&[m0, m1, m2], &CaseChoice::FirstAdmissible(2)).expect("scoped");
+        let report = out.report.expect("the day can be scoped");
+
+        assert_eq!(out.fetched, ["m0", "m1"], "m2 holds nothing the run needs");
+        assert_eq!(
+            cases_on(&out.lines),
+            [
+                (Some("a"), 0),
+                (Some("a"), 1),
+                (Some("d"), 6),
+                (Some("d"), 7)
+            ],
+            "m1 starts at m0's extent, 6, not its event count"
+        );
+        let nodes: Vec<u64> = out
+            .lines
+            .iter()
+            .filter(|l| l["record_kind"] == "graph_node")
+            .map(|l| l["node_id"].as_u64().unwrap_or(u64::MAX))
+            .collect();
+        assert_eq!(
+            nodes,
+            [0, 1, 3],
+            "a's tree, then d's root shifted past m0's 3 node ids"
+        );
+        assert_eq!(
+            out.lines[4]["graph_node_id"], 3,
+            "d's events follow their node"
+        );
+
+        assert_eq!(report.delivery.correlations_checked, 4, "a, b, c, d");
+        assert_eq!(report.delivery.correlations_admitted, 2);
+        assert!(!report.delivery.admits("b"), "no ingress");
+        assert!(!report.delivery.admits("c"), "a hole");
+        let scope = report.scope.as_ref().expect("a scope block");
+        assert_eq!(
+            (
+                scope.members_in_day,
+                scope.members_read,
+                scope.cases_written
+            ),
+            (3, 2, 2)
+        );
+        assert_eq!(scope.correlations_in_day, 5);
+        assert_eq!(
+            report.correlations, 5,
+            "the day's count, from its manifests"
+        );
+        assert_eq!(
+            (scope.events_out_of_scope, scope.graph_nodes_out_of_scope),
+            (3, 1)
+        );
+        assert!(report.balances(), "{}", report.accounting());
+    }
+
+    /// A named case is written even if not whole; ambient traffic and whole node trees ride along.
+    #[test]
+    fn a_named_scope_keeps_ambient_traffic_and_whole_trees() {
+        let m0 = (
+            member_sealed("m0", 1, 0),
+            vec![row(None, &["redis"])],
+            vec![
+                node("m0", 7, None, "bg"),
+                node("m0", 8, Some(7), "bg"),
+                ev("m0", 0, None, 0, "redis", 8),
+                ev("m0", 1, None, 1, "redis", 8),
+            ],
+        );
+        let m1 = (
+            member_sealed("m1", 2, 2),
+            vec![row(Some("x"), &["db"]), row(Some("y"), &["http_incoming"])],
+            vec![
+                node("m1", 0, None, "y"),
+                node("m1", 1, Some(0), "x"),
+                node("m1", 2, Some(0), "y"),
+                node("m1", 3, None, "y"),
+                ev("m1", 0, Some("y"), 0, "http_incoming", 0),
+                ev("m1", 1, Some("x"), 1, "db", 1),
+                ev("m1", 2, Some("y"), 1, "db", 3),
+            ],
+        );
+        let named = CaseChoice::Named(["x".to_owned()].into_iter().collect());
+        let out = scope_day(&[m0, m1], &named).expect("scoped");
+        let report = out.report.expect("the day can be scoped");
+
+        assert_eq!(
+            out.fetched,
+            ["m0", "m1"],
+            "m0 is read for its ambient traffic alone"
+        );
+        assert_eq!(
+            cases_on(&out.lines),
+            [(None, 0), (None, 1), (Some("x"), 3)],
+            "x is written although it has no ingress"
+        );
+        assert!(!report.delivery.admits("x"));
+        let nodes: Vec<u64> = out
+            .lines
+            .iter()
+            .filter(|l| l["record_kind"] == "graph_node")
+            .map(|l| l["node_id"].as_u64().unwrap_or(u64::MAX))
+            .collect();
+        assert_eq!(
+            nodes,
+            [7, 8, 9, 10, 11],
+            "ambient 7-8; x's root 0 and all under it, shifted by 9"
+        );
+        assert!(report.balances(), "{}", report.accounting());
+    }
+
+    /// A member that is not one stream named for it falls back to a whole pull.
+    #[test]
+    fn a_member_that_is_not_its_own_stream_is_not_scoped() {
+        let m0 = (
+            member_sealed("m0", 0, 1),
+            vec![row(Some("a"), &["http_incoming"])],
+            vec![ev("other", 0, Some("a"), 0, "http_incoming", 0)],
+        );
+        let out = scope_day(&[m0], &CaseChoice::FirstAdmissible(1)).expect("no error");
+        assert!(out.report.is_none());
+    }
+
+    /// A sequence past the manifest's extent would collide with the next member's.
+    #[test]
+    fn a_member_whose_events_outrun_its_manifest_is_refused() {
+        let m0 = (
+            member_sealed("m0", 0, 1),
+            vec![row(Some("a"), &["http_incoming"])],
+            vec![ev("m0", 4, Some("a"), 0, "http_incoming", 0)],
+        );
+        let err = scope_day(&[m0], &CaseChoice::FirstAdmissible(1))
+            .err()
+            .expect("refused");
+        assert!(err.contains("manifest ends at 1"), "{err}");
     }
 }
