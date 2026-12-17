@@ -43,10 +43,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN cargo install diesel_cli --version 2.3.5 --no-default-features --features postgres --root /diesel
 
 # ── build stage ──────────────────────────────────────────────────────────────
-# 1.88 (was 1.85): the workspace Cargo.lock now pulls transitive deps with
-# higher MSRVs (home 0.5.12 → 1.88, icu_* 2.2 → 1.86); the host toolchain is
-# already newer, so this only realigns the image build with the current lock.
-FROM rust:1.88-slim-bookworm AS build
+# Matches rust-toolchain.toml: the lock pulls deps that need it (object_store 0.14 → 1.95).
+FROM rust:1.96-slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config libssl-dev libpq-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
