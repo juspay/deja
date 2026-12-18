@@ -2,6 +2,7 @@ import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api, CallRecord, GraphNode, Scorecard, SpanShapeOutcome } from "../lib/api";
+import type { RequestImpact } from "./DeltaSummary";
 import {
   ancestorKeys,
   buildSpine,
@@ -880,9 +881,13 @@ export default function UnifiedView({
   runId,
   scorecard,
   systemName,
+  impact,
 }: {
   runId: string;
   scorecard: Scorecard | null;
+  /** On a pull request run: which requests hold its own changes ("pr") or
+   *  differ only as main's run does ("shared"). Absent on other runs. */
+  impact?: Map<string, RequestImpact>;
   /** The system the run drove (`params.system_under_test`); null means the
    *  deployment's default system. Decides the lattice toggle's DEFAULT — a
    *  system that declares an instrumentation contract wants its lattice
@@ -893,6 +898,7 @@ export default function UnifiedView({
   const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
   const [onlyMarked, setOnlyMarked] = React.useState(false);
   const [showHidden, setShowHidden] = React.useState(false);
+  const [prOnly, setPrOnly] = React.useState(false);
 
   // The lattice default comes from the DECLARATION, never from a hard-coded
   // system name (see lib/systems.ts for why the browser must not know names).
@@ -1058,9 +1064,22 @@ export default function UnifiedView({
       {selectionUnavailable}
       {evidenceBanner}
       {graphBanner}
+      {impact && (
+        <div className="uvimpact">
+          <label className="toggle">
+            <input type="checkbox" checked={prOnly} onChange={(e) => setPrOnly(e.target.checked)} />
+            only requests this PR changed
+          </label>
+          <span className="hint">
+            <span className="imp-dot pr" /> changed by this PR · <span className="imp-dot shared" /> differs as on main ·{" "}
+            <span className="imp-dot" /> same as main
+          </span>
+        </div>
+      )}
       <div className="uvtabs">
-        {model.cases.map((c) => {
+        {model.cases.filter((c) => !prOnly || impact?.get(c.caseId) === "pr" || c.caseId === active.caseId).map((c) => {
           const on = c.caseId === active.caseId;
+          const imp = impact ? impact.get(c.caseId) ?? "clean" : null;
           const bad = MARK_ORDER.filter((m) => m !== "matched").reduce(
             (a, m) => a + (c.counts[m] ?? 0),
             0,
@@ -1071,9 +1090,9 @@ export default function UnifiedView({
               type="button"
               className={on ? "uvtab active" : "uvtab"}
               onClick={() => select(c.root)}
-              title={c.caseId}
+              title={imp ? `${c.caseId} · ${imp === "pr" ? "changed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : c.caseId}
             >
-              <b>{c.caseId.slice(0, 8)}</b>
+              <b>{imp && <span className={`imp-dot ${imp}`} />}{c.caseId.slice(0, 8)}</b>
               <span className="hint">
                 {c.rows} spans{bad > 0 ? ` · ${bad} finding${bad === 1 ? "" : "s"}` : ""}
               </span>

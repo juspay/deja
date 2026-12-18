@@ -5,12 +5,14 @@ import { api, runParams } from "../lib/api";
 import { useDebug, withDebug } from "../lib/debug";
 import {
   candidateRef,
+  liveStageOf,
   systemUnderTest,
   RESULT_STATES,
   resultOf,
   whatHappened,
 } from "../lib/result";
-import { RunListResult } from "../components/Result";
+import type { RunSummaryRow } from "../lib/api";
+import { ResultChip, RunListResult } from "../components/Result";
 import { KillRun } from "../components/KillRun";
 import { useSystems } from "../lib/systems";
 import { MERGE_QUEUE, changeOf } from "../lib/scope";
@@ -69,6 +71,23 @@ export default function RunsPage() {
   // Result classification remains shared with the report. This optional
   // filter is explicitly page-local; system and text search cover history.
   const rows = filter ? page.filter((r) => resultOf(r).state === filter) : page;
+  // Every pull request run comes with main's baseline run, so a flat list is
+  // half baselines, each far from the run it serves. Fold each baseline under
+  // the run that names it, when both are on this page; a baseline whose run is
+  // elsewhere keeps its own row. `?baselines=rows` restores the flat list.
+  const flat = params.get("baselines") === "rows";
+  const shown = new Map(rows.map((r) => [r.run_id, r]));
+  const baselineOf = (r: RunSummaryRow) => {
+    const against = runParams(r)?.delta_against;
+    const b = against ? shown.get(against) : undefined;
+    return b && runParams(b)?.purpose === "baseline" ? b : undefined;
+  };
+  const folded = new Set(flat ? [] : rows.flatMap((r) => baselineOf(r)?.run_id ?? []));
+  const items: { run: RunSummaryRow; sub: boolean }[] = rows.flatMap((r) => {
+    if (folded.has(r.run_id)) return [];
+    const b = flat ? undefined : baselineOf(r);
+    return b ? [{ run: r, sub: false }, { run: b, sub: true }] : [{ run: r, sub: false }];
+  });
   const runsUrl = `/runs${params.size ? `?${params}` : ""}`;
 
   return (
@@ -117,6 +136,10 @@ export default function RunsPage() {
             {runs.data?.next_cursor ? " · older runs available" : " · end of matching history"}
           </>}
         </span>
+        <label className="hint fold-toggle">
+          <input type="checkbox" checked={!flat} onChange={(e) => update("baselines", e.target.checked ? "" : "rows")} />
+          baselines under their PR runs{!loading && folded.size > 0 ? ` (${folded.size})` : ""}
+        </label>
       </div>
 
       <p className="hint">PR impact compares with the named baseline. Recording fidelity compares with the captured traffic.</p>
@@ -135,9 +158,10 @@ export default function RunsPage() {
           <span />
         </div>
 
-        {rows.map((r) => {
+        {items.map(({ run: r, sub }) => {
           const cand = candidateRef(r);
-          const said = whatHappened(r);
+          const result = resultOf(r);
+          const said = whatHappened(r) ?? (result.state === "RUNNING" ? liveStageOf(r) : null);
           const purpose = runParams(r)?.purpose;
           const change = changeOf(r);
           const t = when(r.created_at);
@@ -147,17 +171,26 @@ export default function RunsPage() {
           // The kill control cannot live INSIDE it — a <button> inside an <a>
           // is invalid and the click would be the link's. It sits over the
           // reserved last column instead, so the row stays one anchor.
+          //
+          // A folded baseline is a sub-row of the run above it: same columns,
+          // quieter, so the eye reads the pair as one PR build.
           return (
-            <div className="runrowwrap" key={r.run_id}>
+            <div className={sub ? "runrowwrap sub" : "runrowwrap"} key={`${r.run_id}${sub ? ":sub" : ""}`}>
               <Link
                 className="runrow"
                 to={withDebug(`/r/${r.run_id}`, debug)}
                 state={{ runsUrl }}
                 title={`${r.run_id} · ${r.created_by} · ${t.full}`}
               >
-                <span className="rl-when">{t.short}</span>
+                <span className="rl-when">{sub ? "↳ baseline" : t.short}</span>
                 <span className="rl-result">
-                  <RunListResult run={r} />
+                  {/* The row above already says this is its baseline; what is
+                      left to say is whether main reproduced the recording, or
+                      that it never got that far. */}
+                  {!sub ? <RunListResult run={r} />
+                    : result.state === "REPRODUCED" || result.state === "DIVERGED"
+                    ? <span className="recording-outcome">recording {result.state === "REPRODUCED" ? "reproduced" : "differs"}</span>
+                    : <ResultChip result={result} />}
                 </span>
                 <span className="rl-change" title={change ?? undefined}>{change ?? "—"}</span>
                 <span className="rl-cand mono" title={cand.full}>
@@ -168,7 +201,7 @@ export default function RunsPage() {
                       the default, so this needs no name to compare against. */}
                   {systemUnderTest(r) && <> · {systemUnderTest(r)}</>}
                 </span>
-                <span className="rl-rec mono">{r.recording_id ?? "—"}</span>
+                <span className="rl-rec mono">{sub ? "" : r.recording_id ?? "—"}</span>
                 <span className="rl-said" title={said ?? undefined}>{said ?? "—"}</span>
                 <span className="rl-attempt num" title="Run purpose, as published; attempts are not inferred from a partial history page">
                   {purpose ?? (runParams(r)?.delta_against ? "candidate" : "—")}

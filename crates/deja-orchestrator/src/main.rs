@@ -2283,6 +2283,23 @@ async fn v1_run_page(
             } else {
                 None
             };
+            // A run still moving carries its worker's live stage, as on
+            // `GET /runs/{id}`, so the list can say where it is ("queued",
+            // "[4/6] seeding sidecar stores") instead of a bare "running".
+            // Only unfinished rows read the live file: a finished row's live
+            // state adds nothing the row does not already say.
+            let rows: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let mut body = serde_json::to_value(row).unwrap_or_default();
+                    if !matches!(row.state.as_str(), "completed" | "failed") {
+                        if let Ok(live) = runs::get(&st.root, &row.run_id) {
+                            body["live"] = live_json(&live);
+                        }
+                    }
+                    body
+                })
+                .collect();
             json_ok_ser(&serde_json::json!({ "rows": rows, "next_cursor": next_cursor }))
         }
         Err(e) => error_resp(500, &format!("page runs: {e}")),

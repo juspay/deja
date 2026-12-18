@@ -11,7 +11,6 @@ import {
   RunRow,
   deltaFamily,
   deltaUnavailable,
-  runParams,
 } from "../lib/api";
 import { candidateRef } from "../lib/result";
 import { useDebug, withDebug } from "../lib/debug";
@@ -111,46 +110,25 @@ function groupByLane(reqs: Req[]): [string, Req[]][] {
 // ---------------------------------------------------------------------------
 // blocks
 
-function Facts({ d, prRun, mainRun }: { d: Delta; prRun?: RunRow; mainRun?: RunRow }) {
+/**
+ * What was compared, in one line. The run, its pull request, its commit, main's
+ * run and the recording are all in the header above; what only this panel
+ * knows is main's image, how much was compared, and what was left out.
+ */
+function Facts({ d, mainRun }: { d: Delta; mainRun?: RunRow }) {
   const debug = useDebug();
-  const pr = prRun ? runParams(prRun) : null;
-  const mp = mainRun ? runParams(mainRun) : null;
-  const prCand = prRun ? candidateRef(prRun) : { label: "—", full: "" };
-  const mainCand = mainRun ? candidateRef(mainRun) : { label: "—", full: "" };
+  const mainCand = mainRun ? candidateRef(mainRun) : null;
   const calls = d.rows.filter((r) => r.address.kind === "call").length;
   const notCompared = d.uncovered.m_only.length + d.uncovered.y_only.length;
   return (
-    <div className="delta-facts">
-      <div className="fact">
-        <b>this PR</b>
-        <span className="v mono" title={prCand.full}>{prCand.label}</span>
-        <span className="s">{pr?.label ?? "the run being judged"} · run {short(d.y_run)}</span>
-      </div>
-      <div className="fact">
-        <b>main at</b>
-        <span className="v mono" title={mainCand.full}>{mainCand.label}</span>
-        <span className="s">
-          {mp?.label ?? "this branch's merge-base"} ·{" "}
-          <Link to={withDebug(`/r/${d.m_run}`, debug)} className="mono">main's run {short(d.m_run)}</Link>
-        </span>
-      </div>
-      <div className="fact">
-        <b>recording</b>
-        <span className="v mono">{d.tape ?? prRun?.recording_id ?? "—"}</span>
-        <span className="s">
-          {d.covered_correlations} requests both runs drove
-          {notCompared > 0 && ` · ${notCompared} driven by only one run (or the recording grew between them), not compared`}
-        </span>
-        <span className="s mono">{sealLine(d)}</span>
-      </div>
-      <div className="fact">
-        <b>compared</b>
-        <span className="v">{d.rows.length + d.clean} points per run</span>
-        <span className="s">
-          boundary observations, response statuses and response fields{calls > 0 && ` · ${calls} calls differ on some side`} · time and id seams excluded
-        </span>
-      </div>
-    </div>
+    <p className="delta-facts">
+      Compared <b>{d.rows.length + d.clean}</b> points per run — boundary calls, response statuses and response fields — over{" "}
+      <b>{d.covered_correlations}</b> requests both runs drove, against{" "}
+      <Link to={withDebug(`/r/${d.m_run}`, debug)} className="mono" title={mainCand?.full}>{mainCand?.label ?? `main's run ${short(d.m_run)}`}</Link>.
+      {calls > 0 && ` ${calls} calls differ on some side.`} Time and id seams excluded.
+      {notCompared > 0 && ` ${notCompared} requests were driven by only one run (or the recording grew between them) and were not compared.`}
+      <span className="mono seal" title="the recording both runs read">{sealLine(d)}</span>
+    </p>
   );
 }
 
@@ -617,12 +595,27 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
 // exported blocks
 
 /** One line for a run that exists to be measured against, not judged. */
+/** Each request's part in the pull request's delta: "pr" when it holds a change
+ *  the pull request introduced or changed, "shared" when it differs from the
+ *  recording only the way main's run does. A request in neither is clean. */
+export type RequestImpact = "pr" | "shared";
+export function impactByRequest(d: Delta): Map<string, RequestImpact> {
+  const out = new Map<string, RequestImpact>();
+  for (const r of d.rows) {
+    const fam = deltaFamily(r.bucket);
+    const id = r.address.correlation;
+    if (fam === "introduced" || fam === "changed") out.set(id, "pr");
+    else if (fam === "inherited" && !out.has(id)) out.set(id, "shared");
+  }
+  return out;
+}
+
 export function BaselineNote({ run, label }: { run: string; label?: string }) {
   return (
     <p className="hint delta-baseline-note">
       This is a <b>baseline</b> run{label ? `: ${label}` : ""}. Main replayed on the recording so that pull requests branched
       from it can be measured against it. Its own verdict against the recording measures fidelity separately. A difference can reflect source drift or a replay problem; comparing both runs helps separate shared evidence from PR-specific changes.
-      <span className="mono"> {run}</span>
+      {" "}<Link to={`/runs?q=${encodeURIComponent(run)}`}>PR runs measured against this baseline →</Link>
     </p>
   );
 }
@@ -764,7 +757,7 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
         ))}
       {d && (
         <>
-          <Facts d={d} prRun={prRun.data} mainRun={mainRun.data} />
+          <Facts d={d} mainRun={mainRun.data} />
           {prRead.state === "failed" ? (
             <p className="err">
               This PR's response diffs could not be read, so the panel cannot say which requests differ: {prRead.reason}

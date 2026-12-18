@@ -59,6 +59,27 @@ describe("run history navigation", () => {
     expect(html).toContain('disabled=""');
   });
 
+  it("folds a baseline under the run that names it, and shows it flat on request", () => {
+    const baseline: RunSummaryRow = { ...row, run_id: "exact-baseline", params: { ...row.params, purpose: "baseline", delta_against: undefined } };
+    vi.mocked(useQuery).mockReturnValue({ data: { rows: [row, baseline], next_cursor: null }, isLoading: false, isPlaceholderData: false } as never);
+    const folded = render("/runs");
+    expect(folded.match(/class="runrowwrap sub"/g)).toHaveLength(1);
+    expect(folded).toContain("↳ baseline");
+    expect(folded.indexOf("older-candidate")).toBeLessThan(folded.indexOf("↳ baseline"));
+    expect(folded).toContain("(1)");
+    const flat = render("/runs?baselines=rows");
+    expect(flat).not.toContain("runrowwrap sub");
+    expect(flat).toContain("baseline reference");
+  });
+
+  it("says queued, not running, for a run waiting for a slot, with its live stage", () => {
+    const waiting: RunSummaryRow = { ...row, state: "queued", verdict: null, delta_verdict: null, scorecard_digest: null, live: { status: "queued", stage: "queued at position 3 (8 of 8 running)", step: 0, steps_total: 0, stage_updated_ms: 0, failure_reason: null, candidate_image: null } };
+    vi.mocked(useQuery).mockReturnValue({ data: { rows: [waiting], next_cursor: null }, isLoading: false, isPlaceholderData: false } as never);
+    const html = render("/runs");
+    expect(html).toContain(">queued<");
+    expect(html).toContain("queued at position 3 (8 of 8 running)");
+  });
+
   it("encodes filters and opaque cursor without changing their meaning", async () => {
     const fetch = vi.fn().mockResolvedValue(Response.json({ rows: [], next_cursor: null }));
     vi.stubGlobal("fetch", fetch);

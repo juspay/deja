@@ -112,14 +112,17 @@ function failureText(run: ScoredRun): string | null {
 export function resultOf(run: ScoredRun): RunResult {
   const state = (run.state || "").toLowerCase();
 
-  // 1. Still moving.
+  // 1. Still moving. "queued" is its own label: waiting for a slot and
+  // replaying are different answers to "is it doing anything?".
   if (!TERMINAL.has(state)) {
+    const queued = state === "queued" || !state;
+    const stage = liveStageOf(run);
     return {
       state: "RUNNING",
-      label: "running",
+      label: queued ? "queued" : "running",
       tone: "neutral",
-      headline: run.live?.stage
-        ? `in progress — ${run.live.stage}`
+      headline: stage
+        ? `${queued ? "queued" : "in progress"} — ${stage}`
         : `in progress — ${state || "queued"}`,
       detail: null,
       guard: null,
@@ -261,6 +264,30 @@ export function baselinePollMs(state: string | null | undefined): number | false
  * The WHAT HAPPENED column: the server's own sentence about this run.
  * `verdict.reason` when it was scored, `failure.message` when it was not.
  */
+/** Where a run that is still moving is, from its worker's live state:
+ *  "[4/6] seeding sidecar stores", or the queue's own words while it waits.
+ *  Null when the row carries no live state. */
+export function liveStageOf(run: ScoredRun): string | null {
+  const live = run.live;
+  if (!live?.stage) return null;
+  return live.step > 0 && live.steps_total > 0 ? `[${live.step}/${live.steps_total}] ${live.stage}` : live.stage;
+}
+
+/** A long failure message split for reading: the first sentence (what
+ *  happened), the sentence that quotes the crash's own error when there is
+ *  one, and the rest (where, and why the run was stopped). Short messages are
+ *  returned whole as the lead. Nothing is dropped: lead + rest is the text. */
+export function failureLead(text: string): { lead: string; firstError: string | null; rest: string | null } {
+  const t = text.trim();
+  if (t.length <= 160) return { lead: t, firstError: null, rest: null };
+  const end = t.search(/\.\s+(?=[A-Z])|\n/);
+  if (end < 0) return { lead: t, firstError: null, rest: null };
+  const lead = t.slice(0, end + 1).trim();
+  const rest = t.slice(end + 1).trim();
+  const fe = rest.match(/First error: [^\n]*$/);
+  return { lead, firstError: fe ? fe[0] : null, rest: rest || null };
+}
+
 export function whatHappened(run: ScoredRun): string | null {
   return digestOf(run)?.reason?.trim() || failureText(run);
 }

@@ -1,4 +1,4 @@
-import { RunResult, ScoredRun, resultOf } from "../lib/result";
+import { RunResult, ScoredRun, failureLead, resultOf } from "../lib/result";
 import { runParams } from "../lib/api";
 
 /** The run result as a chip. One vocabulary, five words, used everywhere. */
@@ -37,6 +37,23 @@ export function RunListResult({ run }: { run: ScoredRun }) {
   </>;
 }
 
+/** A long failure message leads with what happened and the crash's own error;
+ *  the explanation stays one click away, whole. */
+function VerdictDetail({ text }: { text: string }) {
+  const { lead, firstError, rest } = failureLead(text);
+  if (!rest) return <pre className="verdict-detail">{text}</pre>;
+  return (
+    <div className="verdict-detail">
+      <div className="lead">{lead}</div>
+      {firstError && <div className="lead first-error">{firstError}</div>}
+      <details>
+        <summary>full message</summary>
+        {text}
+      </details>
+    </div>
+  );
+}
+
 /**
  * The verdict, stated once, at the top of the report.
  *
@@ -53,7 +70,7 @@ export function VerdictBanner({ result }: { result: RunResult }) {
         <span className="verdict-headline">{result.headline}</span>
       </div>
       {result.guard && <div className="verdict-guard">{result.guard}</div>}
-      {result.detail && <pre className="verdict-detail">{result.detail}</pre>}
+      {result.detail && <VerdictDetail text={result.detail} />}
     </div>
   );
 }

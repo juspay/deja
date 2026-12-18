@@ -9,7 +9,7 @@ import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
 import UnifiedView, { revealExecution } from "../components/UnifiedView";
-import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
+import { BaselineNote, DeltaPanel, impactByRequest } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
 import { Side, transportFailure } from "../lib/spine";
@@ -71,16 +71,14 @@ function RunHeader({ run }: { run: RunRow }) {
           <dt>candidate</dt>
           <dd className="mono" title={cand.full}>{cand.label}</dd>
         </div>
-        {gh.pr && (
+        {(gh.pr || gh.commit) && (
           <div>
             <dt>pull request</dt>
-            <dd><a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a></dd>
-          </div>
-        )}
-        {gh.commit && (
-          <div>
-            <dt>commit</dt>
-            <dd className="mono"><a href={gh.commit.href} target="_blank" rel="noreferrer">{gh.commit.label}</a></dd>
+            <dd>
+              {gh.pr && <a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a>}
+              {gh.pr && gh.commit && " @ "}
+              {gh.commit && <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer" title="head commit">{gh.commit.label}</a>}
+            </dd>
           </div>
         )}
         {params?.delta_against && (
@@ -120,14 +118,11 @@ function RunHeader({ run }: { run: RunRow }) {
           </div>
         )}
         <div>
-          <dt>run by</dt>
-          <dd>{run.created_by}</dd>
-        </div>
-        <div>
-          <dt>when</dt>
-          <dd title={new Date(run.created_at).toISOString()}>
+          <dt>when · by</dt>
+          <dd title={`${new Date(run.created_at).toISOString()} · ${run.created_by}`}>
             {new Date(run.created_at).toLocaleString()}
             {dur ? ` · ${dur}` : ""}
+            <span className="by"> · {run.created_by}</span>
           </dd>
         </div>
       </dl>
@@ -764,6 +759,19 @@ export default function ReportPage() {
     enabled: isReplay && scored,
   });
 
+  // A pull request run's delta says which requests hold its own changes. Same
+  // query as the delta panel's, so this reads its cache rather than refetching.
+  const against = run.data ? runParams(run.data)?.delta_against ?? "" : "";
+  const delta = useQuery({
+    queryKey: ["delta", runId, against],
+    queryFn: () => api.delta(runId, against),
+    enabled: !!against,
+  });
+  const impact = React.useMemo(
+    () => (delta.data && !("unavailable" in delta.data) ? impactByRequest(delta.data) : undefined),
+    [delta.data],
+  );
+
   const evidence = React.useMemo(
     () =>
       evidenceOf({ data: calls.data, error: calls.error }, { data: https.data, error: https.error }),
@@ -881,6 +889,7 @@ export default function ReportPage() {
               <UnifiedView
                 runId={runId}
                 scorecard={r.scorecard}
+                impact={impact}
                 systemName={
                   typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
                 }
