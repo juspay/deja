@@ -237,6 +237,7 @@ pre.log { max-height: 420px; overflow-y: auto; }
 .linediff .dl { display: flex; gap: var(--s2); padding: 2px var(--s2); line-height: 1.6; }
 .linediff .dl.del { background: var(--diff-del-line); }
 .linediff .dl.add { background: var(--diff-add-line); }
+.linediff .dl.same .dtext { color: var(--text-muted); }
 .linediff .dsign { width: 1ch; flex: none; color: var(--text-subtle); user-select: none; }
 .linediff .dl.del .dsign { color: var(--red-fg); }
 .linediff .dl.add .dsign { color: var(--green-fg); }

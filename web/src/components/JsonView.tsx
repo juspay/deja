@@ -45,6 +45,7 @@ export function ValuePair({
   }, [baseline, candidate]);
   const note = decoded ? <p className="hint diffnote">Encoded payloads are shown decoded.</p> : null;
 
+  if (a === undefined && b === undefined) return <p className="hint">Neither side has a value.</p>;
   if (a === undefined || b === undefined) {
     const only = a === undefined ? b : a;
     const kind = a === undefined ? "add" : "del";
@@ -61,14 +62,21 @@ export function ValuePair({
   if (isDocument(a) || isDocument(b)) {
     return (
       <>
-        <JsonDiff before={a} after={b} labels={labels} indent={1} />
+        <DeferredDiff before={a} after={b} labels={labels} />
         {note}
       </>
     );
   }
   const sa = scalarText(a, typeof a !== typeof b);
   const sb = scalarText(b, typeof a !== typeof b);
-  const h = sa === sb ? null : highlightString(sa, sb);
+  // Equal values are one plain line: a red line and a green one would read as a change.
+  if (sa === sb)
+    return (
+      <div className="linediff">
+        <div className="dl same"><span className="dsign" /><span className="dlbl">both</span><span className="dtext">{sa}</span></div>
+      </div>
+    );
+  const h = highlightString(sa, sb);
   return (
     <div className="linediff">
       <div className="dl del">
@@ -103,6 +111,48 @@ export function ValuePair({
       </div>
     </div>
   );
+}
+
+/** Above this many values a line diff costs seconds (its LCS is quadratic), so the sides are shown apart. */
+const DIFF_CAP = 2000;
+
+/** Counts a value's nodes, stopping once past `cap`. */
+function sizeOf(v: unknown, cap: number): number {
+  let n = 0;
+  const stack = [v];
+  while (stack.length && n <= cap) {
+    const x = stack.pop();
+    n += 1;
+    if (typeof x === "object" && x !== null) stack.push(...Object.values(x));
+  }
+  return n;
+}
+
+/* The split diff, computed only once the fold around it is open: React renders
+   a closed <details>' children too, and every selected span renders several. */
+function DeferredDiff({ before, after, labels }: { before: unknown; after: unknown; labels: [string, string] }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const [shown, setShown] = React.useState(false);
+  React.useEffect(() => {
+    const fold = ref.current?.closest("details");
+    if (!fold || fold.open) return setShown(true);
+    const onToggle = () => fold.open && setShown(true);
+    fold.addEventListener("toggle", onToggle);
+    return () => fold.removeEventListener("toggle", onToggle);
+  }, []);
+  const large = React.useMemo(() => Math.max(sizeOf(before, DIFF_CAP), sizeOf(after, DIFF_CAP)) > DIFF_CAP, [before, after]);
+  if (!shown) return <div ref={ref} className="hint">comparing…</div>;
+  if (large)
+    return (
+      <div className="bigpair">
+        <p className="hint">Over {DIFF_CAP} values: shown side by side, not diffed line by line.</p>
+        <h4>− {labels[0]}</h4>
+        <JsonView value={before} />
+        <h4>+ {labels[1]}</h4>
+        <JsonView value={after} />
+      </div>
+    );
+  return <JsonDiff before={before} after={after} labels={labels} indent={1} />;
 }
 
 function isDocument(v: unknown): boolean {

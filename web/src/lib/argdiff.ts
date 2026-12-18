@@ -115,7 +115,8 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   if (isObj(rec) && isObj(cand)) {
     // A body captured both parsed and as bytes: the parsed form says what
     // changed; the bytes would repeat it as thousands of one-byte leaves.
-    const parsedOnBoth = rec.json !== undefined && cand.json !== undefined;
+    // The recorder writes `json: null` for a body that is not JSON; only a real parse stands in for the bytes.
+    const parsedOnBoth = rec.json != null && cand.json != null;
     for (const k of new Set([...Object.keys(rec), ...Object.keys(cand)])) {
       if (parsedOnBoth && k === "raw_bytes") continue;
       walk(rec[k], cand[k], path ? `${path}.${k}` : k, out);
@@ -181,7 +182,7 @@ export function expandDocuments(v: unknown): { value: unknown; decoded: boolean 
     if (isObj(x)) {
       const out: Record<string, unknown> = {};
       for (const [k, val] of Object.entries(x)) {
-        if (k === "raw_bytes" && x.json !== undefined) {
+        if (k === "raw_bytes" && x.json != null) {
           decoded = true;
           continue;
         }

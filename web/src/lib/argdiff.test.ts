@@ -190,3 +190,14 @@ describe("documents opened for reading", () => {
     expect(expandDocuments({ id: "pay_123", n: 2 })).toEqual({ value: { id: "pay_123", n: 2 }, decoded: false });
   });
 });
+
+describe("a body the recorder could not parse", () => {
+  // The recorder writes `json: null` for a non-JSON body; its bytes are then the only evidence.
+  const body = (bytes: number[]) => ({ bytes_len: bytes.length, json: null, raw_bytes: bytes });
+  test("two different binary bodies of one length still differ", () => {
+    expect(diffArgs(body([1, 2, 3]), body([1, 9, 3])).length).toBeGreaterThan(0);
+  });
+  test("keeps the bytes when nothing was parsed", () => {
+    expect(expandDocuments(body([1, 2])).value).toEqual(body([1, 2]));
+  });
+});
