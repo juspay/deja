@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { MERGE_QUEUE, changeOf, reposOf, scopesOf } from "./scope";
+import { MERGE_QUEUE, changeOf, githubLinksOf, reposOf, scopesOf } from "./scope";
 import type { RunSummaryRow } from "./api";
 
 const run = (run_id: string, params: Record<string, unknown>): RunSummaryRow =>
@@ -46,3 +46,24 @@ test("changeOf shows the label, or the PR number when there is no label", () => 
   expect(changeOf(run("b", { github: gh(7) }))).toBe("PR #7");
   expect(changeOf(run("c", {}))).toBeNull();
 });
+
+describe("githubLinksOf", () => {
+  const sha = "74b3ef85380a68ed6b94d832c7b801496db182e6";
+  test("links the pull request and its head commit", () => {
+    const l = githubLinksOf(run("pr", { github: { repo: "juspay/hyperswitch", pr_number: 15754, head_sha: sha } }));
+    expect(l.pr).toEqual({ label: "PR #15754", href: "https://github.com/juspay/hyperswitch/pull/15754" });
+    expect(l.commit).toEqual({ label: "74b3ef8538", href: `https://github.com/juspay/hyperswitch/commit/${sha}` });
+  });
+  test("a run with no pull request links nothing", () => {
+    expect(githubLinksOf(run("manual", {}))).toEqual({ pr: null, commit: null });
+  });
+  test("malformed parts are dropped rather than linked", () => {
+    expect(githubLinksOf(run("x", { github: { repo: "evil.example/../x y", pr_number: 1, head_sha: sha } }))).toEqual({ pr: null, commit: null });
+    for (const repo of ["../..", "juspay/..", "ju.spay/x", "juspay/."]) {
+      expect(githubLinksOf(run("z", { github: { repo, pr_number: 1, head_sha: sha } })).pr).toBeNull();
+    }
+    const l = githubLinksOf(run("y", { github: { repo: "juspay/hyperswitch", pr_number: 0, head_sha: "not-a-sha" } }));
+    expect(l).toEqual({ pr: null, commit: null });
+  });
+});
+

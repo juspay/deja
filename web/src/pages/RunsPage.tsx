@@ -182,6 +182,11 @@ export default function RunsPage() {
           );
         })}
 
+        {/* Rows from the previous scope stay hidden while the next one loads —
+            they would read as matches of the new search. Say so in the table
+            itself, where the rows will appear, rather than leave it blank. */}
+        {loading && <p className="hint runempty" role="status">loading matching history…</p>}
+
         {!loading && !runs.error && rows.length === 0 && (
           <p className="hint runempty">
             {page.length === 0 ? (
