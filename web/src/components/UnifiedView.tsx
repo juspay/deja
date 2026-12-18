@@ -801,7 +801,19 @@ function ArgCompare({ main, pr, note }: { main: unknown; pr: unknown; note: stri
 
 /** What this pull request did at a row, in the order a reviewer asks it:
  *  recording, main, this PR; whose difference it is; then the arguments. */
-function PrStory({
+/** `?node=`: a graph node id, or `root` for a click on the request's own row, which has none. */
+export function nodeParam(v: string | null): { atRoot: boolean; wantNode: number | null } {
+  const atRoot = v === "root";
+  return { atRoot, wantNode: v && !atRoot ? Number(v) : null };
+}
+
+/** A request tab's dot. A request main never drove has no delta rows: it was not compared, not unchanged. */
+export function tabImpact(caseId: string, per: { pr: number; fixed: number; shared: number } | undefined, uncompared: Set<string>) {
+  if (uncompared.has(caseId)) return "uncompared";
+  return per?.pr ? "pr" : per?.fixed ? "fixed" : per?.shared ? "shared" : "clean";
+}
+
+export function PrStory({
   at,
   prCalls,
   mainCalls,
@@ -830,7 +842,9 @@ function PrStory({
           if (r.m === "tape") {
             args = <ArgCompare main={prCall.recorded?.args} pr={prCall.observed?.args} note="Main made this call as recorded, so main's arguments are the recorded ones." />;
           } else if (r.m === "absent") {
-            args = <div className="prargs"><p className="hint">Main does not make this call. This PR's arguments:</p><JsonView value={prCall.observed?.args} /></div>;
+            args = r.y === "absent"
+              ? <p className="hint">Neither main nor this PR makes this call; only the recording does.</p>
+              : <div className="prargs"><p className="hint">Main does not make this call. This PR's arguments:</p><JsonView value={prCall.observed?.args} /></div>;
           } else if (mainCalls) {
             const mainCall = callAtAddress(r.address, mainCalls);
             args = mainCall
@@ -1178,6 +1192,8 @@ export default function UnifiedView({
     () => new Set([...(overlay?.perCase ?? new Map<string, { pr: number; fixed: number }>()).entries()].filter(([, c]) => c.pr + c.fixed > 0).map(([k]) => k)),
     [overlay],
   );
+  // Requests main never drove have no delta rows: nothing compared them, so they are not "same as main".
+  const uncompared = React.useMemo(() => new Set(delta?.uncovered.y_only ?? []), [delta]);
   // Opens on the requests the PR changed, like the tree opens on their paths.
   const prOnly = prOnlyPref ?? prCases.size > 0;
   // A tab names its request by path, which a reviewer recognises; the
@@ -1210,20 +1226,20 @@ export default function UnifiedView({
   // the case root, which is exactly and only where that happens — the graph
   // chain is always a suffix of span_path, so unaddressable rows are the
   // shallowest ones (1 of 325 on this run: the `HTTP request` root).
-  const wantNode = params.get("node") ? Number(params.get("node")) : null;
+  const { atRoot, wantNode } = nodeParam(params.get("node"));
   const wantSide: Side = params.get("side") === "rep" ? "rep" : "rec";
   // With no row addressed, a pull request run opens on its first change in
   // this request, so the story is on screen without a click.
   const firstPrNode = React.useMemo(() => {
     if (!overlay || !active || !prCases.has(active.caseId)) return undefined;
-    const walk = (n: SpineNode): SpineNode | undefined =>
-      overlay.at.get(n.key)?.mark === "pr" ? n : n.children.map(walk).find(Boolean);
-    return walk(active.root);
+    const walk = (mark: string) => (n: SpineNode): SpineNode | undefined =>
+      overlay.at.get(n.key)?.mark === mark ? n : n.children.map(walk(mark)).find(Boolean);
+    return walk("pr")(active.root) ?? walk("fixed")(active.root);
   }, [overlay, active, prCases]);
   const selectedNode: SpineNode | undefined =
     (wantNode != null && !caseUnavailable
       ? active?.byNode[wantSide].get(wantNode)
-      : undefined) ?? (wantNode == null ? firstPrNode : undefined) ?? active?.root;
+      : undefined) ?? (wantNode == null && !atRoot ? firstPrNode : undefined) ?? active?.root;
 
   React.useEffect(() => {
     if (wantNode != null && selectedNode) revealExecution();
@@ -1237,7 +1253,8 @@ export default function UnifiedView({
     const top = row.offsetTop - tree.offsetTop;
     if (top < tree.scrollTop || top > tree.scrollTop + tree.clientHeight - row.offsetHeight)
       tree.scrollTop = Math.max(0, top - tree.clientHeight / 3);
-  });
+    // Only when the selection moves: a caret or a toolbar box must not pull the tree back.
+  }, [selectedNode?.key]);
 
   // A deep link must be able to see what it addressed: opening one expands its
   // ancestors rather than leaving the row hidden inside a collapsed branch.
@@ -1270,13 +1287,21 @@ export default function UnifiedView({
         next.set("node", String(chosen.nodeId));
         next.set("side", chosen.side);
       } else {
-        next.delete("node");
+        next.set("node", "root");
         next.delete("side");
       }
       setParams(next, { replace: true });
     },
     [params, setParams],
   );
+  // A tab opens its request where a reader starts: on this PR's first change, if any.
+  const openCase = (caseId: string) => {
+    const next = new URLSearchParams(params);
+    next.set("case", caseId);
+    next.delete("node");
+    next.delete("side");
+    setParams(next, { replace: true });
+  };
 
   if (calls.isLoading || https.isLoading || graph.isLoading)
     return <p className="hint">loading execution…</p>;
@@ -1324,7 +1349,8 @@ export default function UnifiedView({
     activeHasPr && prPath
       ? flattenPrPath(active.root, collapsed, overlay!.onPath, selectedNode)
       : flatten(active.root, collapsed, onlyMarked);
-  const quietRecording = !!overlay && !showRecording;
+  // With nothing compared against main, the recording's marks are all there is to show.
+  const quietRecording = !!overlay && !showRecording && !uncompared.has(active.caseId);
   const hidTotal = model.hiddenTotals.rec + model.hiddenTotals.rep;
   const unattrib = model.unattributed.reduce((a, u) => a + u.total, 0);
 
@@ -1342,17 +1368,23 @@ export default function UnifiedView({
           <span className="hint">
             <span className="imp-dot pr" /> changed by this PR · <span className="imp-dot shared" /> differs as on main ·{" "}
             <span className="imp-dot" /> same as main
+            {uncompared.size > 0 && <> · <span className="imp-dot uncompared" /> not compared with main</>}
           </span>
         </div>
+      )}
+      {overlay && overlay.unplaced > 0 && (
+        <p className="hint">
+          {overlay.unplaced} of this PR's differences belong to requests this tree does not hold; the comparison above lists them.
+        </p>
       )}
       <div className="uvtabs">
         {[...model.cases]
           .sort((a, b) => Number(a.caseId.startsWith("(")) - Number(b.caseId.startsWith("(")))
-          .filter((c) => !prOnly || prCases.has(c.caseId) || c.caseId === active.caseId)
+          .filter((c) => !prOnly || prCases.has(c.caseId) || uncompared.has(c.caseId) || c.caseId === active.caseId)
           .map((c) => {
           const on = c.caseId === active.caseId;
           const per = overlay?.perCase.get(c.caseId);
-          const imp = overlay ? (per?.pr ? "pr" : per?.fixed ? "fixed" : per?.shared ? "shared" : "clean") : null;
+          const imp = overlay ? tabImpact(c.caseId, per, uncompared) : null;
           const bad = MARK_ORDER.filter((m) => m !== "matched").reduce(
             (a, m) => a + (c.counts[m] ?? 0),
             0,
@@ -1363,13 +1395,15 @@ export default function UnifiedView({
               key={c.caseId}
               type="button"
               className={on ? "uvtab active" : "uvtab"}
-              onClick={() => select(c.root)}
-              title={`${pathOf.get(c.caseId) ?? ""} ${c.caseId}${imp ? ` · ${imp === "pr" ? "changed by this PR" : imp === "fixed" ? "fixed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : ""}`.trim()}
+              onClick={() => openCase(c.caseId)}
+              title={`${pathOf.get(c.caseId) ?? ""} ${c.caseId}${imp ? ` · ${imp === "pr" ? "changed by this PR" : imp === "fixed" ? "fixed by this PR" : imp === "shared" ? "differs as on main" : imp === "uncompared" ? "not compared with main" : "same as main"}` : ""}`.trim()}
             >
               <b>{imp && <span className={`imp-dot ${imp}`} />}<span className="uvtabname">{label}</span></b>
               <span className="hint">
                 {overlay
-                  ? per?.pr
+                  ? imp === "uncompared"
+                    ? `not compared with main · ${c.rows} spans`
+                    : per?.pr
                     ? `${per.pr} PR change${per.pr === 1 ? "" : "s"} · ${c.rows} spans`
                     : per?.fixed
                     ? `${per.fixed} fixed by this PR · ${c.rows} spans`

@@ -98,7 +98,8 @@ export function overlayOf(d: Delta, cases: CaseModel[]): PrOverlay {
     if (mark === "fixed") counts.fixed += 1;
     if (mark === "shared") counts.shared += 1;
     perCase.set(n.caseId, counts);
-    if (mark === "pr") {
+    // A fix is a change of this PR's too; its request must not open on a bare root.
+    if (mark === "pr" || mark === "fixed") {
       onPath.add(n.key);
       ancestorKeys(n).forEach((k) => onPath.add(k));
     }

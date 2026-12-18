@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { Delta, DeltaRow } from "./api";
 import type { CaseModel, SpineNode } from "./spine";
 import { changeLabel, flattenPrPath, overlayOf, verdictText } from "./prOverlay";
-import { routeOf } from "../components/UnifiedView";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { CallRecord } from "./api";
+import { nodeParam, PrStory, routeOf, tabImpact } from "../components/UnifiedView";
 
 const node = (caseId: string, path: string, children: SpineNode[] = []): SpineNode => ({
   key: `${caseId}|${path}`, caseId, path, name: path.split(">").pop()!, depth: path.split(">").length - 1,
@@ -60,6 +62,12 @@ describe("the pull request's delta over the call tree", () => {
     expect(o.perCase.get("r1")).toEqual({ pr: 0, fixed: 1, shared: 0 });
   });
 
+  it("puts a fix on the path, so a fixed-only request does not open on a bare root", () => {
+    const o = overlayOf(delta([call("r1", "HTTP request>webhook>crypto>encrypt", "resolved", { hash: "m" }, "tape")]), cases);
+    expect(o.onPath.has(encrypt.key)).toBe(true);
+    expect(flattenPrPath(root, new Set(), o.onPath, undefined).map((n) => n.key)).toContain(encrypt.key);
+  });
+
   it("shows only the path to the PR's changes, but never hides the selected node", () => {
     const o = overlayOf(delta([call("r1", "HTTP request>webhook>crypto>encrypt", "introduced")]), cases);
     expect(flattenPrPath(root, new Set(), o.onPath, undefined).map((n) => n.name)).toEqual(["HTTP request", "webhook", "crypto", "encrypt"]);
@@ -77,9 +85,30 @@ describe("the pull request's delta over the call tree", () => {
 
 describe("request tab names", () => {
   it("reads id-like path segments as {id} and leaves words alone", () => {
-    expect(routeOf("/payments/pay_777a1lRHlT4TQ9/confirm")).toBe("/payments/{id}/confirm");
-    expect(routeOf("/payments/20260806061140114")).toBe("/payments/{id}");
+    expect(routeOf("/payments/pay_TestId0000000A/confirm")).toBe("/payments/{id}/confirm");
+    expect(routeOf("/payments/20990101000000000")).toBe("/payments/{id}");
     expect(routeOf("/payments/list")).toBe("/payments/list");
     expect(routeOf(undefined)).toBeUndefined();
+  });
+});
+
+describe("call graph selection and tabs", () => {
+  it("keeps a click on the request's own row on that row, apart from opening the tab", () => {
+    expect(nodeParam("root")).toEqual({ atRoot: true, wantNode: null });
+    expect(nodeParam(null)).toEqual({ atRoot: false, wantNode: null });
+    expect(nodeParam("42")).toEqual({ atRoot: false, wantNode: 42 });
+  });
+  it("calls a request main never drove not compared, never same as main", () => {
+    expect(tabImpact("y1", undefined, new Set(["y1"]))).toBe("uncompared");
+    expect(tabImpact("r1", undefined, new Set(["y1"]))).toBe("clean");
+    expect(tabImpact("r1", { pr: 0, fixed: 1, shared: 0 }, new Set())).toBe("fixed");
+  });
+  it("does not say this PR makes a call that neither side makes", () => {
+    const row = call("r1", "HTTP request>webhook>crypto>encrypt", "inherited_omission", "absent", "absent");
+    const recorded = { correlation_id: "r1", boundary: "km", method_name: "call_encryption_service", source_event_global_sequence: 1,
+      recorded: { span_path: "HTTP request>webhook>crypto>encrypt", args: { a: 1 } } } as unknown as CallRecord;
+    const html = renderToStaticMarkup(<PrStory at={{ mark: "shared", rows: [row] }} prCalls={[recorded]} mainLoading={false} mainError={null} />);
+    expect(html).toContain("Neither main nor this PR makes this call");
+    expect(html).not.toContain("This PR&#x27;s arguments");
   });
 });
