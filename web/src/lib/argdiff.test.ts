@@ -9,7 +9,7 @@
 // the difference away, so a real divergence was reported as agreement.
 
 import { describe, expect, test } from "vitest";
-import { diffArgs, summarizeLeaves } from "./argdiff";
+import { diffArgs, expandDocuments, summarizeLeaves } from "./argdiff";
 
 /** The single line a row shows for the first changed leaf. */
 function line(recorded: unknown, candidate: unknown): string {
@@ -175,5 +175,18 @@ describe("documents carried inside other values", () => {
     const a = { request_body: { json: { a: 1 }, raw_bytes: [1, 2, 3], bytes_len: 3 } };
     const b = { request_body: { json: { a: 2 }, raw_bytes: [1, 2, 4, 5], bytes_len: 4 } };
     expect(diffArgs(a, b).map((d) => d.path).sort()).toEqual(["request_body.bytes_len", "request_body.json.a"]);
+  });
+});
+
+describe("documents opened for reading", () => {
+  test("a base64 JSON payload inside a request reads as its fields", () => {
+    const v = { request: { data: btoa(JSON.stringify({ body: JSON.stringify({ a: 1 }) })) } };
+    expect(expandDocuments(v)).toEqual({ value: { request: { data: { body: { a: 1 } } } }, decoded: true });
+  });
+  test("a body keeps its parsed form and drops its bytes", () => {
+    expect(expandDocuments({ json: { a: 1 }, raw_bytes: [1, 2] })).toEqual({ value: { json: { a: 1 } }, decoded: true });
+  });
+  test("leaves plain values alone", () => {
+    expect(expandDocuments({ id: "pay_123", n: 2 })).toEqual({ value: { id: "pay_123", n: 2 }, decoded: false });
   });
 });

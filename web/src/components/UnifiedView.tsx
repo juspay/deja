@@ -89,13 +89,6 @@ function LeafRow({ d, labels }: { d: LeafDiff; labels?: [string, string] }) {
         <div className="suppressed">
           captured numeric arrays — {a} elements recorded, {b} replayed. Read the scorer's comparison above for their behavioral classification.
         </div>
-      ) : d.highlight ? (
-        <div className="strhl">
-          <span className="ctx">{d.highlight.before}</span>
-          {d.highlight.recordedMid && <del>{d.highlight.recordedMid}</del>}
-          {d.highlight.candidateMid && <ins>{d.highlight.candidateMid}</ins>}
-          <span className="ctx">{d.highlight.after}</span>
-        </div>
       ) : (
         <ValuePair baseline={d.recorded} candidate={d.candidate} labels={labels} />
       )}
@@ -743,9 +736,6 @@ function ArgCompare({ main, pr, note }: { main: unknown; pr: unknown; note: stri
             First difference at <code>{leaves[0].path || "(value)"}</code>
             {leaves.length > 1 && <span className="hint"> · {leaves.length} differing fields</span>}
           </p>
-          {leaves.slice(0, 12).some((d) => d.highlight) && (
-            <p className="hint">In text values, struck is main and highlighted is this PR.</p>
-          )}
           <div className="argdiff">
             {leaves.slice(0, 12).map((d, i) => <LeafRow key={i} d={d} labels={["main", "this PR"]} />)}
           </div>

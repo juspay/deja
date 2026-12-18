@@ -227,18 +227,30 @@ pre.log { max-height: 420px; overflow-y: auto; }
   padding: var(--s2) var(--s3); font-size: var(--fs-12); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .strhl .ctx { color: var(--text-faint); }
-.strhl del { background: var(--diff-del-word); color: var(--text); text-decoration: line-through; border-radius: var(--r-xs); padding: 0 3px; }
-.strhl ins { background: var(--diff-mod-word); color: var(--amber-fg); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.strhl del { background: var(--diff-del-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.strhl ins { background: var(--diff-add-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
 
 .spanpath { display: block; margin-top: 4px; color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
 
-/* value pair (recorded -> replayed) */
-.valuepair { display: flex; align-items: flex-start; gap: var(--s3); }
-.valuepair .side { flex: 1; min-width: 0; }
-.valuepair .sidelbl { display: block; font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-subtle); margin-bottom: 2px; }
-.valuepair .side.recorded .sidelbl { color: var(--green-fg); }
-.valuepair .side.candidate .sidelbl { color: var(--red-fg); }
-.valuepair .arrow { color: var(--text-faint); padding-top: 16px; }
+/* two values compared: removed red, added green, as in a code review */
+.linediff, .onlyside { border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; font-family: var(--font-mono); font-size: var(--fs-12); background: var(--surface-inset); }
+.linediff .dl { display: flex; gap: var(--s2); padding: 2px var(--s2); line-height: 1.6; }
+.linediff .dl.del { background: var(--diff-del-line); }
+.linediff .dl.add { background: var(--diff-add-line); }
+.linediff .dsign { width: 1ch; flex: none; color: var(--text-subtle); user-select: none; }
+.linediff .dl.del .dsign { color: var(--red-fg); }
+.linediff .dl.add .dsign { color: var(--green-fg); }
+.linediff .dlbl { flex: none; min-width: 7ch; color: var(--text-faint); font-size: var(--fs-11); user-select: none; }
+.linediff .dtext { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.linediff del { background: var(--diff-del-word); text-decoration: none; border-radius: var(--r-xs); }
+.linediff ins { background: var(--diff-add-word); text-decoration: none; border-radius: var(--r-xs); }
+.onlyside.add { background: var(--diff-add-line); border-left: 3px solid var(--diff-add-edge); }
+.onlyside.del { background: var(--diff-del-line); border-left: 3px solid var(--diff-del-edge); }
+.onlyside .onlyhdr { padding: 2px var(--s2); font-size: var(--fs-11); color: var(--text-muted); }
+.onlyside.add .onlyhdr { color: var(--green-fg); }
+.onlyside.del .onlyhdr { color: var(--red-fg); }
+.onlyside pre.jsonblock, .onlyside code.jsonline { background: transparent; border: 0; margin: 0; }
+.diffnote { margin: 4px 0 0; }
 code.jsonline { background: var(--surface-inset); padding: 1px 6px; border-radius: var(--r-xs); font-size: var(--fs-12); overflow-wrap: anywhere; }
 pre.jsonblock {
   background: var(--surface-inset); border: 1px solid var(--border); border-radius: var(--r-sm); padding: var(--s2) var(--s3);
@@ -267,6 +279,12 @@ pre.jsonblock.clamped::after { content: ""; position: absolute; left: 0; right: 
 .jdk .line-number { color: var(--text-faint); background: var(--surface); border-right: 1px solid var(--border-muted) !important; user-select: none; text-align: right; }
 .jdk .expand-line { background: var(--surface-raised); color: var(--accent); cursor: pointer; }
 .jdk .message-line { color: var(--text-faint); }
+.jdk .json-diff-viewer tr td.line-modify:nth-child(-n + 2) { background: #2a1416; }
+.jdk .json-diff-viewer tr td.line-modify:nth-child(n + 3) { background: #0f2317; }
+/* Lines wrap, at word boundaries: the library's `break-all` split keys and
+   values mid-word ("fingerpr" / "int"), which read as broken text. A token
+   with no break in it (a hash, base64) still wraps where it must. */
+.jdk .json-diff-viewer pre { word-break: normal; overflow-wrap: anywhere; }
 .splithdr { display: flex; }
 .splithdr > div { flex: 1; padding: var(--s1) var(--s3); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.05em; }
 /* Git convention: the left/recorded column is the "before" and is tinted red by
@@ -444,8 +462,8 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 .fwhat { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); padding: 2px var(--s3) 6px 34px; font-size: var(--fs-11); }
 .fleaf, .uvwhat { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
 .fleaf .jpath, .uvwhat .jpath { color: var(--cyan); }
-.fleaf del, .uvwhat del { background: var(--diff-del-word); color: var(--text); text-decoration: line-through; border-radius: var(--r-xs); padding: 0 3px; }
-.fleaf ins, .uvwhat ins { background: var(--diff-mod-word); color: var(--amber-fg); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.fleaf del, .uvwhat del { background: var(--diff-del-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.fleaf ins, .uvwhat ins { background: var(--diff-add-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
 .fmore { color: var(--text-faint); }
 .uvwhat { font-size: var(--fs-11); flex: 0 1 45%; overflow: hidden; white-space: nowrap; }
 .uvwhat del, .uvwhat ins { overflow: hidden; text-overflow: ellipsis; max-width: 160px; }

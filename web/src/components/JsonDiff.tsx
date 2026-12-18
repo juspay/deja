@@ -26,10 +26,30 @@ const differ = new Differ({
 // dist/viewer.js), and an inline style beats every stylesheet regardless of
 // specificity or import order. It is also immune to the library's CSS churn.
 // Measured against --text-muted: add 8.07:1, remove 8.49:1, modify 8.29:1.
-const BG_COLOUR = { add: "#0f2317", remove: "#2a1416", modify: "#211c10" };
+//
+// A modified line has no colour here on purpose. The library paints one colour
+// on both halves of the row, amber; a code review paints the old half red and
+// the new half green, so styles.css does that by cell position (the row is
+// number, old line, number, new line), with the same two colours as below.
+const BG_COLOUR = { add: "#0f2317", remove: "#2a1416" };
 
 /** A GitHub-style split before/after diff of two JSON values. */
-export function JsonDiff({ before, after, split = true }: { before: unknown; after: unknown; split?: boolean }) {
+export function JsonDiff({
+  before,
+  after,
+  split = true,
+  labels = ["recorded — what it used to be", "replayed — what it is now"],
+  indent = 2,
+}: {
+  before: unknown;
+  after: unknown;
+  split?: boolean;
+  /** The two columns' names, old side first. */
+  labels?: [string, string];
+  /** Spaces per level. A narrow box wants 1: at 2, a key ten levels deep is
+   *  all indentation and wraps below its own line number. */
+  indent?: number;
+}) {
   const diff = React.useMemo(
     () => differ.diff(before ?? null, after ?? null),
     [before, after],
@@ -38,14 +58,14 @@ export function JsonDiff({ before, after, split = true }: { before: unknown; aft
     <div className="jdk">
       {split && (
         <div className="splithdr">
-          <div className="rec">recorded — what it used to be</div>
-          <div className="rep">replayed — what it is now</div>
+          <div className="rec">− {labels[0]}</div>
+          <div className="rep">+ {labels[1]}</div>
         </div>
       )}
       <Viewer
         diff={diff}
         bgColour={BG_COLOUR}
-        indent={2}
+        indent={indent}
         lineNumbers
         highlightInlineDiff
         inlineDiffOptions={{ mode: "word", wordSeparator: " " }}

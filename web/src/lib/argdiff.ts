@@ -165,6 +165,36 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   out.push(diff);
 }
 
+/* A value with the documents it carries opened up, for reading as text: a
+   string holding JSON, or base64 holding JSON, becomes that JSON, and a body
+   captured both parsed and as bytes keeps only its parsed form. Returns
+   whether anything was decoded, so a view can say so. */
+export function expandDocuments(v: unknown): { value: unknown; decoded: boolean } {
+  let decoded = false;
+  const go = (x: unknown): unknown => {
+    const doc = parsedDocument(x) ?? base64Document(x);
+    if (doc !== undefined) {
+      decoded = true;
+      return go(doc);
+    }
+    if (Array.isArray(x)) return x.map(go);
+    if (isObj(x)) {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(x)) {
+        if (k === "raw_bytes" && x.json !== undefined) {
+          decoded = true;
+          continue;
+        }
+        out[k] = go(val);
+      }
+      return out;
+    }
+    return x;
+  };
+  const value = go(v);
+  return { value, decoded };
+}
+
 /* Changed leaves between recorded and candidate argument objects. */
 export function diffArgs(recorded: unknown, candidate: unknown): LeafDiff[] {
   const out: LeafDiff[] = [];
