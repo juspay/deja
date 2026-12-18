@@ -1,6 +1,6 @@
 import { MemoryRouter } from "react-router-dom";
 import { RecordingFidelity } from "../pages/ReportPage";
-import { revealExecution, ValueDiverged } from "../components/UnifiedView";
+import { evidenceFolds, Matched, revealExecution, storyArgCalls, ValueDiverged } from "../components/UnifiedView";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
@@ -588,6 +588,68 @@ describe("review evidence hierarchy", () => {
     expect(html).toContain("version 2 is not supported");
     expect(html).toContain("did not publish a supported comparison subject");
     expect(html).not.toContain("A recorded response can still be substituted");
+  });
+
+  it("decides each evidence fold from the story above and the finding's subject", () => {
+    const args = { version: 1, subject: "arguments", verdict: { kind: "diverged" } } as const;
+    const res = { version: 1, subject: "result", verdict: { kind: "diverged" } } as const;
+    const served = call({ recorded: { args: {}, result: { ok: 1 } }, observed: { args: {} }, comparison: args });
+    const both = call({ recorded: { args: {}, result: { ok: 1 } }, observed: { args: {}, result: { ok: 2 } }, comparison: res });
+    const ctx = { argsInStory: false, hasStory: false, finding: true };
+    expect(evidenceFolds(served, ctx)).toEqual({ args: "raw", argsOpen: true, result: "served", resultOpen: false });
+    expect(evidenceFolds(served, { ...ctx, argsInStory: true, hasStory: true }).args).toBe("hidden");
+    expect(evidenceFolds(served, { ...ctx, hasStory: true }).args).toBe("against");
+    expect(evidenceFolds(both, ctx)).toEqual({ args: "raw", argsOpen: false, result: "diff", resultOpen: true });
+    expect(evidenceFolds(call({ ...served, observed: { args: {}, result: null } }), ctx).result).toBe("served");
+    // A refused call keeps its own branch; a result-subject fold with nothing replayed has no diff to open.
+    expect(evidenceFolds(call({ ...served, stopped: true }), ctx).result).toBe("diff");
+    expect(evidenceFolds(call({ ...served, comparison: res }), ctx).resultOpen).toBe(false);
+    // Agreement opens nothing, and an unsupported comparison version names no subject.
+    expect(evidenceFolds(both, { ...ctx, finding: false })).toMatchObject({ argsOpen: false, resultOpen: false });
+    expect(evidenceFolds(call({ ...served, comparison: { ...args, version: 2 } }), ctx).argsOpen).toBe(false);
+  });
+
+  it("hides a card's arguments only for the tape rows the story actually shows", () => {
+    const calls = [0, 1, 2, 3, 4, 5].map((n) => call({ source_event_global_sequence: n, recorded: { span_path: "request>send" }, observed: { span_path: "request>send" } }));
+    const row = (n: number, m: DeltaRow["m"], bucket: DeltaRow["bucket"] = "changed"): DeltaRow => ({
+      address: { kind: "call", correlation: "request-a", boundary: "api", operation: "send", span_path: "request>send", recorded_event: n, occurrence: 0 },
+      bucket, m, y: { hash: "candidate-identity" }, blocking: true,
+    });
+    // The story shows four rows, PR changes first: the shared tape row at 0 sorts past them and is not shown.
+    const at = { mark: "pr" as const, rows: [row(0, "tape", "inherited"), row(1, "tape"), row(2, { hash: "main" }), row(3, "tape"), row(4, "absent"), row(5, "tape")] };
+    expect([...storyArgCalls(at, calls)]).toEqual([calls[1], calls[3]]);
+    expect(storyArgCalls(undefined, calls).size).toBe(0);
+  });
+
+  it("opens the arguments finding and shows a served response instead of a diff against nothing", () => {
+    const c = call({ kind: "value_diverged", recorded: { args: { a: 1 }, result: { status: "ok" } }, observed: { args: { a: 2 } }, comparison: { version: 1, subject: "arguments", verdict: { kind: "diverged" } } });
+    const html = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} />);
+    expect(html).toContain('<details class="evraw" open=""><summary>Raw captured arguments</summary>');
+    expect(html).toContain('<details class="evraw"><summary>Recorded response (served to the replay)</summary>');
+    expect(html).toContain("The replay served the recorded response; it captured none of its own.");
+    expect(html).not.toContain("only recorded has this");
+    const story = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} argsInStory hasStory />);
+    expect(story).not.toContain("captured arguments");
+    expect(story).not.toContain("full arguments, recorded and replayed");
+    const mainDiffered = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} hasStory />);
+    expect(mainDiffered).toContain("<summary>Arguments against the recording</summary>");
+  });
+
+  it("opens the result fold when the finding is about a result both sides returned", () => {
+    const c = call({ kind: "value_diverged", recorded: { args: {}, result: { n: 1 } }, observed: { args: {}, result: { n: 2 } }, comparison: { version: 1, subject: "result", verdict: { kind: "diverged" } } });
+    const html = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} />);
+    expect(html).toContain('<details class="evraw" open=""><summary>Raw captured result</summary>');
+    expect(html).toContain('<details class="evraw"><summary>Raw captured arguments</summary>');
+    expect(html).not.toContain("served to the replay");
+  });
+
+  it("keeps a matched call's folds closed, without the story's arguments or a diff against nothing", () => {
+    const c = call({ recorded: { args: { a: 1 }, result: { status: "ok" } }, observed: { args: { a: 1 } } });
+    const html = renderToStaticMarkup(<Matched e={{ call: c, sides: ["rec", "rep"] }} argsInStory hasStory />);
+    expect(html).not.toContain("open=");
+    expect(html).not.toContain("captured arguments");
+    expect(html).toContain("Recorded response (served to the replay)");
+    expect(html).not.toContain("only recorded has this");
   });
 
   it("keeps failed and zero-request fidelity guards expanded while folding ordinary tape drift", () => {

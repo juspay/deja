@@ -218,7 +218,7 @@ pre.log { max-height: 420px; overflow-y: auto; }
 /* ---- field-level leaf diff (unified view detail panel) ---- */
 .argdiff { display: grid; gap: var(--s2); margin: var(--s3) 0 var(--s1); }
 .leafdiff { border-left: 2px solid var(--border); padding-left: var(--s3); }
-.leafdiff .jpath { color: var(--cyan); font-size: var(--fs-12); margin-bottom: 3px; }
+.leafdiff .jpath { color: var(--cyan); font-size: var(--fs-12); margin-bottom: 3px; overflow-wrap: anywhere; } /* a decoded path has no spaces; it must not widen its panel */
 .bm b { color: var(--text); }
 
 /* windowed string highlight (the buried-value diff) */

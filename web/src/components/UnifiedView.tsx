@@ -159,13 +159,50 @@ function typeNameOf(v: unknown): string | null {
   return o && typeof o.type_name === "string" ? o.type_name : null;
 }
 
+/** Where a card sits: whether a PR story is above it, and which calls' arguments it already compared. */
+export type CardContext = { argsInStory?: boolean; hasStory?: boolean };
+
+export type EvidenceFolds = {
+  /** `hidden`: the story above already compares these arguments; `against`: it compared main instead. */
+  args: "hidden" | "raw" | "against";
+  argsOpen: boolean;
+  /** `served`: the replay returned the recorded response and captured none of its own. */
+  result: "served" | "diff";
+  resultOpen: boolean;
+};
+
+/** Which raw folds a call's card draws, and which one opens; one rule for every card. */
+export function evidenceFolds(c: CallRecord, ctx: { argsInStory: boolean; hasStory: boolean; finding: boolean }): EvidenceFolds {
+  const subject = ctx.finding && c.comparison?.version === 1 ? c.comparison.subject : null;
+  // A substituted call has no replayed result of its own, so a diff would read as "returned nothing".
+  const served = !c.stopped && c.recorded?.result !== undefined && c.observed?.result == null;
+  return {
+    args: ctx.argsInStory ? "hidden" : ctx.hasStory ? "against" : "raw",
+    argsOpen: subject === "arguments",
+    result: served ? "served" : "diff",
+    resultOpen: subject === "result" && c.recorded?.result !== undefined && c.observed?.result != null,
+  };
+}
+
+/** The recorded response the replay was given back, in place of a diff against nothing. */
+function ServedResult({ c }: { c: CallRecord }) {
+  return (
+    <details className="evraw">
+      <summary>Recorded response (served to the replay)</summary>
+      <p className="hint">The replay served the recorded response; it captured none of its own.</p>
+      <JsonView value={c.recorded?.result} />
+    </details>
+  );
+}
+
 /** A scorer-published value finding; origin does not identify replay strategy. */
-export function ValueDiverged({ e }: { e: CallEntry }) {
+export function ValueDiverged({ e, argsInStory = false, hasStory = false }: { e: CallEntry } & CardContext) {
   const c = e.call;
   const stopped = !!c.stopped;
   const subject = c.comparison?.version === 1 ? c.comparison.subject : null;
   const tr = typeNameOf(c.recorded?.result);
   const to = typeNameOf(c.observed?.result);
+  const folds = evidenceFolds(c, { argsInStory, hasStory, finding: true });
   return (
     <div className="evidence ev-value">
       <CallHead c={c} />
@@ -208,16 +245,22 @@ export function ValueDiverged({ e }: { e: CallEntry }) {
         </>
       ) : (
         <>
-          <details className="evraw">
-            <summary>Raw captured result</summary>
-            <FieldDiff recorded={c.recorded?.result} candidate={c.observed?.result} />
-            <ValuePair baseline={c.recorded?.result} candidate={c.observed?.result} />
-          </details>
-          <details className="evraw">
-            <summary>Raw captured arguments</summary>
-            <FieldDiff recorded={c.recorded?.args} candidate={c.observed?.args} />
-            <FullArguments c={c} />
-          </details>
+          {folds.result === "served" ? (
+            <ServedResult c={c} />
+          ) : (
+            <details className="evraw" open={folds.resultOpen}>
+              <summary>Raw captured result</summary>
+              <FieldDiff recorded={c.recorded?.result} candidate={c.observed?.result} />
+              <ValuePair baseline={c.recorded?.result} candidate={c.observed?.result} />
+            </details>
+          )}
+          {folds.args !== "hidden" && (
+            <details className="evraw" open={folds.argsOpen}>
+              <summary>{folds.args === "against" ? "Arguments against the recording" : "Raw captured arguments"}</summary>
+              <FieldDiff recorded={c.recorded?.args} candidate={c.observed?.args} />
+              <FullArguments c={c} />
+            </details>
+          )}
         </>
       )}
     </div>
@@ -506,8 +549,10 @@ function UnrecognisedKind({ e }: { e: CallEntry }) {
   );
 }
 
-function Matched({ e }: { e: CallEntry }) {
+export function Matched({ e, argsInStory = false, hasStory = false }: { e: CallEntry } & CardContext) {
   const c = e.call;
+  // Agreement, not a finding: nothing opens by itself.
+  const folds = evidenceFolds(c, { argsInStory, hasStory, finding: false });
   return (
     <div className="evidence ev-matched">
       <CallHead c={c} />
@@ -516,16 +561,20 @@ function Matched({ e }: { e: CallEntry }) {
       {(httpFactsOf(c.recorded?.args) || httpFactsOf(c.observed?.args)) && (
         <details className="evraw"><summary>Captured network-call facts</summary><HttpCallFacts e={e} /></details>
       )}
-      {c.recorded?.args !== undefined && (
+      {c.recorded?.args !== undefined && folds.args !== "hidden" && (
         <details className="evraw">
-          <summary>Raw captured arguments, recorded and replayed</summary>
+          <summary>{folds.args === "against" ? "Arguments against the recording" : "Raw captured arguments, recorded and replayed"}</summary>
           <ValuePair baseline={c.recorded.args} candidate={c.observed?.args} />
         </details>
       )}
-      <details className="evraw">
-        <summary>Raw captured result, recorded and replayed</summary>
-        <ValuePair baseline={c.recorded?.result} candidate={c.observed?.result} />
-      </details>
+      {folds.result === "served" ? (
+        <ServedResult c={c} />
+      ) : (
+        <details className="evraw">
+          <summary>Raw captured result, recorded and replayed</summary>
+          <ValuePair baseline={c.recorded?.result} candidate={c.observed?.result} />
+        </details>
+      )}
     </div>
   );
 }
@@ -767,9 +816,7 @@ function PrStory({
   mainError: string | null;
   onWantMain?: () => void;
 }) {
-  const order = { pr: 0, fixed: 1, shared: 2 } as const;
-  const rows = [...at.rows].sort((a, b) => order[rowMark(a)] - order[rowMark(b)]);
-  const shown = rows.slice(0, 4);
+  const shown = storyRows(at);
   return (
     <section className={`prstory p-${at.mark}`}>
       {shown.map((r, i) => {
@@ -821,9 +868,25 @@ function PrStory({
           </div>
         );
       })}
-      {rows.length > shown.length && <p className="hint">and {rows.length - shown.length} more at this span.</p>}
+      {at.rows.length > shown.length && <p className="hint">and {at.rows.length - shown.length} more at this span.</p>}
     </section>
   );
+}
+
+/** The rows the story shows, in its order; the cards below read the same list. */
+function storyRows(at: PrAt): DeltaRow[] {
+  const order = { pr: 0, fixed: 1, shared: 2 } as const;
+  return [...at.rows].sort((a, b) => order[rowMark(a)] - order[rowMark(b)]).slice(0, 4);
+}
+
+/** Calls whose recorded-against-replayed arguments the story already shows (main matched the recording). */
+export function storyArgCalls(at: PrAt | undefined, prCalls: CallRecord[]): Set<CallRecord> {
+  const out = new Set<CallRecord>();
+  for (const r of at ? storyRows(at) : []) {
+    const call = r.m === "tape" ? callAtAddress(r.address, prCalls) : null;
+    if (call) out.add(call);
+  }
+  return out;
 }
 
 function rowMark(r: DeltaRow): "pr" | "fixed" | "shared" {
@@ -841,6 +904,7 @@ function SpanDetail({
   graphIndex,
   scorecard,
   story,
+  storyArgs,
 }: {
   node: SpineNode;
   selected: { nodeId: number | null; side: Side };
@@ -850,6 +914,8 @@ function SpanDetail({
   scorecard?: Scorecard | null;
   /** On a pull request run, what the PR did here — read before the evidence. */
   story?: React.ReactNode;
+  /** Calls whose arguments the story already compares against the recording. */
+  storyArgs?: Set<CallRecord>;
 }) {
   // A row is a SITE. When it holds several instances the panel enumerates them
   // and each one is separately addressable, because `(correlation, span_path)`
@@ -910,7 +976,8 @@ function SpanDetail({
         ))}
         {node.calls.map((e, i) => {
           const k = e.call.kind;
-          if (k === "value_diverged") return <ValueDiverged key={i} e={e} />;
+          const ctx = { argsInStory: !!storyArgs?.has(e.call), hasStory: !!story };
+          if (k === "value_diverged") return <ValueDiverged key={i} e={e} {...ctx} />;
           if (k === "omitted") return <Omitted key={i} e={e} />;
           if (k === "environmental")
             return <Environmental key={i} e={e} note={boundaryNotes[e.call.boundary] ?? null} />;
@@ -927,7 +994,7 @@ function SpanDetail({
           // scorer tomorrow must degrade to "no panel yet, here are the values",
           // never to a claim of agreement.
           if (k === "matched" || k === "recovered" || k === "deterministic" || k === "approved_noise")
-            return <Matched key={i} e={e} />;
+            return <Matched key={i} e={e} {...ctx} />;
           return <UnrecognisedKind key={i} e={e} />;
         })}
         <HiddenList label="record-side framing/internal" groups={node.hiddenRec} />
@@ -1449,12 +1516,15 @@ export default function UnifiedView({
         </div>
         {selectedNode && (
           <SpanDetail
+            // Folds open by finding only on first render; a fresh panel per span and instance re-applies that.
+            key={`${selectedNode.key}|${wantSide}${wantNode ?? ""}`}
             node={selectedNode}
             selected={{ nodeId: wantNode, side: wantSide }}
             onPick={(nodeId, side) => select(selectedNode, { nodeId, side })}
             boundaryNotes={boundaryNotes}
             graphIndex={graphIndex}
             scorecard={scorecard}
+            storyArgs={storyArgCalls(overlay?.at.get(selectedNode.key), evidence.calls)}
             story={
               overlay?.at.get(selectedNode.key) ? (
                 <PrStory
