@@ -639,6 +639,12 @@ describe("failure banner lead", () => {
     expect(r.firstError).toBe("First error: thread 'main' panicked at config: missing field");
     expect(text.startsWith(r.lead)).toBe(true);
   });
+  it("splits the orchestrator's crash wording after its cause", () => {
+    const text = "Candidate container crashed (Error, exit 101), restarted 2×; the run stopped before scoring. Pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101). A restarted container comes back COLD. Failing the run rather than scoring those divergences. First error: thread 'main' panicked at src/config.rs:10:5: missing field `x`";
+    const r = failureLead(text);
+    expect(r.lead).toBe("Candidate container crashed (Error, exit 101), restarted 2×; the run stopped before scoring.");
+    expect(r.firstError).toBe("First error: thread 'main' panicked at src/config.rs:10:5: missing field `x`");
+  });
   it("does not end the lead at a colon inside the first sentence", () => {
     const text = "pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101). A restarted container comes back COLD — its in-process state is empty, so the rest of the replay would diverge. Failing the run rather than scoring those divergences";
     expect(failureLead(text).lead).toBe("pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101).");
