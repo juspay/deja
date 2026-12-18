@@ -96,25 +96,3 @@ export function githubLinksOf(run: Pick<RunSummaryRow, "params">): { pr: Link | 
     : null;
   return { pr, commit };
 }
-
-/** The comment that re-runs a pull request's replay through the pipeline. */
-export const RETRY_COMMAND = "/replay";
-
-/**
- * Where to retry this run, or null when a `/replay` comment would not retry it.
- *
- * Retrying goes through the pull request on purpose: the pipeline that answers
- * `/replay` is the one that owns the pull request's check and comment, so a
- * retry started anywhere else would leave both reading the old result. Hence
- * none for a baseline (it is retried with its pull request), a merge-queue run
- * (`/replay` replays the pull request's head, not the queue commit), a run with
- * no pull request, or one that has not finished.
- */
-export function retryOf(run: Pick<RunSummaryRow, "params" | "state">): { href: string } | null {
-  const p = runParams(run);
-  if (!p?.github || p.purpose === "baseline") return null;
-  if ((p.label ?? "").startsWith(QUEUE_LABEL)) return null;
-  if (!["completed", "failed"].includes((run.state || "").toLowerCase())) return null;
-  const { pr } = githubLinksOf(run);
-  return pr ? { href: pr.href } : null;
-}

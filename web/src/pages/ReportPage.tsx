@@ -4,7 +4,7 @@ import { Link, useLocation, useParams, useSearchParams } from "react-router-dom"
 import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, ChangeReach } from "../lib/api";
 import { baselineContext, candidateRef, resultOf, RunResult } from "../lib/result";
 import { stageElapsedMs, useDebug, withDebug } from "../lib/debug";
-import { githubLinksOf, retryOf, RETRY_COMMAND } from "../lib/scope";
+import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
@@ -36,41 +36,6 @@ function CopyButton({ text, label }: { text: string; label: string }) {
   );
 }
 
-/**
- * Retry a pull request run the way the pipeline expects: a `/replay` comment
- * on the pull request. The pipeline that answers it owns the pull request's
- * check and comment, so this is the only retry that updates them. One click
- * copies the command and opens the pull request; posting it stays with the
- * person, under their own GitHub account.
- */
-function RetryButton({ run }: { run: RunRow }) {
-  const retry = retryOf(run);
-  const [copied, setCopied] = React.useState(false);
-  if (!retry) return null;
-  return (
-    <a
-      className="btn"
-      href={retry.href}
-      target="_blank"
-      rel="noreferrer"
-      title={`Copies ${RETRY_COMMAND} and opens the pull request: post it as a comment there to run the replay again on the current head`}
-      onClick={() => {
-        void navigator.clipboard?.writeText(RETRY_COMMAND).then(() => {
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 4000);
-        }, () => undefined);
-      }}
-    >
-      <svg className="btn-icon" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89" />
-        <path d="M13.5 2.5v3.2h-3.2" />
-      </svg>
-      {copied ? <>copied <code>{RETRY_COMMAND}</code> · paste it on the PR</> : "re-run"}
-      <span className="btn-ext" aria-hidden="true">↗</span>
-    </a>
-  );
-}
-
 function took(run: RunRow): string | null {
   if (!run.started_at || !run.finished_at) return null;
   const ms = new Date(run.finished_at).getTime() - new Date(run.started_at).getTime();
@@ -96,7 +61,6 @@ function RunHeader({ run }: { run: RunRow }) {
       <div className="rhead-top">
         <code className="rhead-id">{run.run_id}</code>
         <CopyButton text={`${window.location.origin}/r/${run.run_id}`} label="copy link" />
-        <RetryButton run={run} />
         <AcknowledgeButton run={run} />
         {/* Renders itself only while the run is still running, and stays to
             report what the kill removed once it is not. */}
