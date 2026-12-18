@@ -87,23 +87,21 @@ export function AcknowledgeLine({ runId, d }: { runId: string; d: Delta }) {
   if (groups.length === 0) return null;
   const effective = effectiveOf(d);
   const gh = acks.data.github;
-  const uncovered = groups.filter((g) => !g.ack).reduce((n, g) => n + g.rows.length, 0);
+  // Counted in shapes, the unit the acknowledge page works in and the
+  // header button counts, so the page does not say "7" in one place and
+  // "28" in another for the same work.
+  const shapes = (state: string) => groups.filter((g) => g.ack?.state === state).length;
+  const unmarked = groups.filter((g) => !g.ack).length;
   const unread = v.unread_acknowledgements ?? 0;
   const text =
     effective === "acknowledged"
-      ? `Every blocking PR difference is acknowledged: ${groups.length} shapes in ${requestsOf(groups)} requests. The effective Deja delta is acknowledged.`
-      : `${groups.length} blocking shapes in ${requestsOf(groups)} requests: ${v.acknowledged ?? 0} rows acknowledged, ${v.proposed ?? 0} proposed, ${v.stale ?? 0} stale, ${uncovered} not yet marked. All blocking shapes must be acknowledged to accept this delta.${unread > 0 ? ` ${unread} acknowledgement${unread === 1 ? "" : "s"} could not be read and did not count.` : ""}`;
+      ? `Every blocking shape is acknowledged: ${groups.length} in ${requestsOf(groups)} requests. The effective Deja delta is acknowledged.`
+      : `To accept this delta, acknowledge all ${groups.length} blocking shape${groups.length === 1 ? "" : "s"} (${requestsOf(groups)} requests): ${shapes("acknowledged")} acknowledged, ${shapes("proposed")} proposed, ${shapes("stale")} stale, ${unmarked} not yet marked.${unread > 0 ? ` ${unread} acknowledgement${unread === 1 ? "" : "s"} could not be read and did not count.` : ""}`;
   return (
-    <div className={`delta-ack-verdict tone-${effective === "acknowledged" ? "acknowledged" : "bad"}`}>
-      <span className={`chip solid ${effective === "acknowledged" ? "acknowledged" : "fail"}`}>{effective}</span>
-      <div className="txt">
-        <span className="h">{text}</span>
-        <span className="sub">
-          PR {gh.repo}#{gh.pr_number} ·{" "}
-          <Link to={withDebug(`/r/${runId}/acknowledge`, debug)}>open the acknowledge page →</Link>
-        </span>
-      </div>
-    </div>
+    <span className={`ack-line tone-${effective === "acknowledged" ? "acknowledged" : "todo"}`} title={`PR ${gh.repo}#${gh.pr_number}`}>
+      {text}{" "}
+      <Link to={withDebug(`/r/${runId}/acknowledge`, debug)}>Open the acknowledge page →</Link>
+    </span>
   );
 }
 

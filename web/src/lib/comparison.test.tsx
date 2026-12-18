@@ -1,12 +1,13 @@
 import { MemoryRouter } from "react-router-dom";
 import { RecordingFidelity } from "../pages/ReportPage";
-import { ValueDiverged } from "../components/UnifiedView";
+import { revealExecution, ValueDiverged } from "../components/UnifiedView";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
 import { acceptedBodyReasons, callComparisonText, deltaRequestCounts, deltaReviewCounts, httpJudgment, joinDeltaResponses, responseFinding, responseMark, SAME_AS_RECORDING } from "./comparison";
 import { CallComparison, CorrelationOutcome, ResponseEvidence } from "../components/Comparison";
-import { BoundaryObservations, FieldTable, Headline, SideCell } from "../components/DeltaSummary";
+import { BoundaryObservations, FieldTable, Headline, SideCell, sharedParent } from "../components/DeltaSummary";
+import { groupCharged } from "./acknowledge";
 import { buildSpine } from "./spine";
 import { resultOf } from "./result";
 
@@ -479,6 +480,15 @@ describe("review evidence hierarchy", () => {
     expect(html).not.toContain("decides the check");
   });
 
+  it("says a delta whose blocking changes are all acknowledged is accepted, not under review", () => {
+    const d = delta([deltaRow("$.metadata", "introduced")]);
+    d.verdict = { ...d.verdict, effective: "acknowledged" };
+    const html = renderToStaticMarkup(<Headline d={d} />);
+    expect(html).toContain("all acknowledged");
+    expect(html).toContain("tone-good");
+    expect(html).not.toContain("review required");
+  });
+
   it.each([0, 1])("does not present an empty or inconclusive comparison as a clean PR impact", (total) => {
     const d = delta([], { covered_correlations: total, verdict: { pass: true, changed: 0, introduced: 0, inherited: 0, resolved: 0, reason: "no difference" } });
     if (total) d.sides.m.tape_verdict = { pass: false, inconclusive: true, reason: "insufficient evidence" };
@@ -507,6 +517,53 @@ describe("review evidence hierarchy", () => {
     expect(loading).not.toContain("not published");
     const loaded = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
     expect(loaded).toContain("not published at this exact address");
+  });
+
+  it("groups the PR's boundary changes into shapes, the same count the acknowledge page uses", () => {
+    const at = (correlation: string, op: string, path: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: op, span_path: path, recorded_event: 1, occurrence: 0 });
+    const encrypt = "HTTP request>ROOT_SPAN>payments_confirm>create_event>crypto_operation>encrypt_via_api";
+    const send = "HTTP request>ROOT_SPAN>payments_confirm>create_event>trigger_webhook>send_request";
+    const rows = [
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-b", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "send_request", send) },
+    ];
+    const d = delta(rows);
+    const html = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
+    expect(html.match(/<details class="shape"/g)).toHaveLength(2);
+    expect(groupCharged(d)).toHaveLength(2);
+    expect(html).toContain("2 boundary shapes (2 blocking) · 3 observations in 2 requests");
+    // Each shape's own row: request a's encrypt and request b's encrypt are one shape of 2 requests.
+    expect(html).toMatch(/<span class="n">2 requests<\/span>/);
+    expect(html).toMatch(/<span class="n">1 request<\/span>/);
+    expect(html).toContain("blocking · ");
+    // Where they are, by the span they share; never a cause.
+    expect(html).toContain("All 2 shapes are under");
+    expect(sharedParent(rows)?.label).toBe("create_event");
+  });
+
+  it("names no shared parent when the changes share only the request's root", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "db", operation: "find", span_path: path, recorded_event: 1, occurrence: 0 } });
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find"), at("HTTP request>ROOT_SPAN>b>find")])).toBeNull();
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find")])).toBeNull();
+  });
+
+  it("finds the shared span when two flows reach it", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "km", operation: "encrypt", span_path: path, recorded_event: 1, occurrence: 0 } });
+    const parent = sharedParent([
+      at("HTTP request>ROOT_SPAN>payments_confirm>core>raise_webhook>crypto>encrypt"),
+      at("HTTP request>ROOT_SPAN>payments_retrieve>core>raise_webhook>send"),
+    ]);
+    expect(parent?.label).toBe("raise_webhook");
+    expect(parent?.full.split("\n")).toHaveLength(2);
+  });
+
+  it("judges a span name that recurs on a path by its deepest occurrence", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "km", operation: "encrypt", span_path: path, recorded_event: 1, occurrence: 0 } });
+    // "wrap" is the root's child here, and again deeper: only the deeper one is shared below the root.
+    const parent = sharedParent([at("HTTP request>wrap>a>wrap>x>encrypt"), at("HTTP request>wrap>b>wrap>y>encrypt")]);
+    expect(parent?.label).toBe("wrap");
+    expect(parent?.full).toBe("HTTP request › wrap › a › wrap\nHTTP request › wrap › b › wrap");
   });
 
   it("keeps ledger-published exact node anchors navigable when the optional execution graph is missing", () => {
@@ -542,6 +599,21 @@ describe("review evidence hierarchy", () => {
       const guardedHtml = renderToStaticMarkup(<RecordingFidelity run={guarded} result={resultOf(guarded)} paired />);
       expect(guardedHtml).not.toContain("<details");
       expect(guardedHtml).toContain("Recording fidelity");
+    }
+  });
+});
+
+describe("opening a finding", () => {
+  it("opens the call-graph fold even after the reader collapsed it", () => {
+    class Details { open = false; scrolled = false; scrollIntoView() { this.scrolled = true; } }
+    const fold = new Details();
+    vi.stubGlobal("HTMLDetailsElement", Details);
+    vi.stubGlobal("document", { getElementById: (id: string) => (id === "execution" ? fold : null) });
+    try {
+      revealExecution(true);
+      expect(fold).toMatchObject({ open: true, scrolled: true });
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

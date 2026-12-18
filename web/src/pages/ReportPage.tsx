@@ -8,7 +8,7 @@ import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
-import UnifiedView from "../components/UnifiedView";
+import UnifiedView, { revealExecution } from "../components/UnifiedView";
 import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
@@ -465,7 +465,7 @@ function ChangeReachPanel({ run }: { run: RunRow }) {
         </span>
       </div>
       {countsDisagree && (
-        <p className="err">Coverage reports {d.driven_requests} driven requests, while this scorecard reports {driven}. These totals disagree; coverage is not proof that the changed behavior was tested.</p>
+        <p className="hint">Coverage reports {d.driven_requests} driven requests, while this scorecard reports {driven}. These totals disagree; coverage is not proof that the changed behavior was tested.</p>
       )}
       {d.caveats.map((c, i) => (
         <div className="trustrow warn" key={i}>
@@ -741,7 +741,7 @@ export default function ReportPage() {
   const debugHref = withDebug(location.pathname + location.search, true);
   const runsUrl = location.state?.runsUrl;
   const returnTo = typeof runsUrl === "string" && (runsUrl === "/runs" || runsUrl.startsWith("/runs?")) ? runsUrl : "/runs";
-  const [, setParams] = useSearchParams();
+  const [searchParams, setParams] = useSearchParams();
 
   const run = useQuery({
     queryKey: ["run", runId],
@@ -793,7 +793,7 @@ export default function ReportPage() {
         },
         { replace: true },
       );
-      document.getElementById("execution")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      revealExecution(true);
     },
     [setParams],
   );
@@ -827,11 +827,16 @@ export default function ReportPage() {
 
       {isReplay && scored && (
         <>
-          <section>
-            <h2>Coverage and confidence</h2>
-            <TrustStrip run={r} />
-            <ChangeReachPanel run={r} />
-          </section>
+          {/* On a pull request run the question is PR impact, above; what
+              follows is supporting evidence, one line each until opened. A
+              run with no baseline has no PR impact, so its evidence is open. */}
+          <details className="delta-box report-fold" open={!runParams(r)?.delta_against}>
+            <summary className="head"><span className="t">Coverage and confidence</span><span className="c">scope, matching and changed-code reach</span></summary>
+            <div className="body">
+              <TrustStrip run={r} />
+              <ChangeReachPanel run={r} />
+            </div>
+          </details>
 
           <details className="delta-box">
             <summary className="head"><span className="t">Recording comparison diagnostics</span><span className="c">findings, requests and boundaries against the recording</span></summary>
@@ -870,16 +875,18 @@ export default function ReportPage() {
               were two tabs answering halves of the same question — "where did
               this go wrong" and "what exactly changed there". They are one
               tree with one detail panel now. */}
-          <section id="execution">
-            <h2>Execution — recorded against replayed</h2>
-            <UnifiedView
-              runId={runId}
-              scorecard={r.scorecard}
-              systemName={
-                typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
-              }
-            />
-          </section>
+          <details className="delta-box report-fold" id="execution" open={!runParams(r)?.delta_against || searchParams.has("case")}>
+            <summary className="head"><span className="t">Requests and call graph</span><span className="c">recorded against replayed, one request at a time</span></summary>
+            <div className="body">
+              <UnifiedView
+                runId={runId}
+                scorecard={r.scorecard}
+                systemName={
+                  typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
+                }
+              />
+            </div>
+          </details>
         </>
       )}
 
