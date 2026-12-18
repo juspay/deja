@@ -224,9 +224,9 @@ export function resultOf(run: ScoredRun): RunResult {
  * it is. The pipeline replays main at the merge-base beside every pull
  * request; when that run failed too, the failure is not specific to the pull
  * request (on 2026-12-17 a config crash failed main and the pull request alike). When
- * main completed, the failure belongs to this build. Stated as what the
- * baseline did, never as a cause: both runs failing says the failure is
- * shared, not why.
+ * main completed, only the pull request's run failed — its build, or a one-off
+ * the retry will show. Stated as what the baseline did, never as a cause: both
+ * runs failing says the failure is shared, not why.
  *
  * Null when it does not apply — the run did not fail, names no baseline, or is
  * a baseline itself — or when the baseline has not been read.
@@ -243,7 +243,7 @@ export function baselineContext(
     return { shared: true, text: "Main's baseline run failed too, so this failure is not specific to this pull request." };
   }
   if (state === "completed") {
-    return { shared: false, text: "Main's baseline run completed on the same recording, so this failure is specific to this pull request's build." };
+    return { shared: false, text: "Main's baseline run completed on the same recording; only this pull request's run failed. A retry tells a one-off failure from one this build causes." };
   }
   return { shared: null, text: "Main's baseline run has not finished yet." };
 }
