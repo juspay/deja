@@ -227,18 +227,30 @@ pre.log { max-height: 420px; overflow-y: auto; }
   padding: var(--s2) var(--s3); font-size: var(--fs-12); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .strhl .ctx { color: var(--text-faint); }
-.strhl del { background: var(--diff-del-word); color: var(--text); text-decoration: line-through; border-radius: var(--r-xs); padding: 0 3px; }
-.strhl ins { background: var(--diff-mod-word); color: var(--amber-fg); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.strhl del { background: var(--diff-del-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.strhl ins { background: var(--diff-add-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
 
 .spanpath { display: block; margin-top: 4px; color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
 
-/* value pair (recorded -> replayed) */
-.valuepair { display: flex; align-items: flex-start; gap: var(--s3); }
-.valuepair .side { flex: 1; min-width: 0; }
-.valuepair .sidelbl { display: block; font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-subtle); margin-bottom: 2px; }
-.valuepair .side.recorded .sidelbl { color: var(--green-fg); }
-.valuepair .side.candidate .sidelbl { color: var(--red-fg); }
-.valuepair .arrow { color: var(--text-faint); padding-top: 16px; }
+/* two values compared: removed red, added green, as in a code review */
+.linediff, .onlyside { border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; font-family: var(--font-mono); font-size: var(--fs-12); background: var(--surface-inset); }
+.linediff .dl { display: flex; gap: var(--s2); padding: 2px var(--s2); line-height: 1.6; }
+.linediff .dl.del { background: var(--diff-del-line); }
+.linediff .dl.add { background: var(--diff-add-line); }
+.linediff .dsign { width: 1ch; flex: none; color: var(--text-subtle); user-select: none; }
+.linediff .dl.del .dsign { color: var(--red-fg); }
+.linediff .dl.add .dsign { color: var(--green-fg); }
+.linediff .dlbl { flex: none; min-width: 7ch; color: var(--text-faint); font-size: var(--fs-11); user-select: none; }
+.linediff .dtext { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.linediff del { background: var(--diff-del-word); text-decoration: none; border-radius: var(--r-xs); }
+.linediff ins { background: var(--diff-add-word); text-decoration: none; border-radius: var(--r-xs); }
+.onlyside.add { background: var(--diff-add-line); border-left: 3px solid var(--diff-add-edge); }
+.onlyside.del { background: var(--diff-del-line); border-left: 3px solid var(--diff-del-edge); }
+.onlyside .onlyhdr { padding: 2px var(--s2); font-size: var(--fs-11); color: var(--text-muted); }
+.onlyside.add .onlyhdr { color: var(--green-fg); }
+.onlyside.del .onlyhdr { color: var(--red-fg); }
+.onlyside pre.jsonblock, .onlyside code.jsonline { background: transparent; border: 0; margin: 0; }
+.diffnote { margin: 4px 0 0; }
 code.jsonline { background: var(--surface-inset); padding: 1px 6px; border-radius: var(--r-xs); font-size: var(--fs-12); overflow-wrap: anywhere; }
 pre.jsonblock {
   background: var(--surface-inset); border: 1px solid var(--border); border-radius: var(--r-sm); padding: var(--s2) var(--s3);
@@ -267,6 +279,12 @@ pre.jsonblock.clamped::after { content: ""; position: absolute; left: 0; right: 
 .jdk .line-number { color: var(--text-faint); background: var(--surface); border-right: 1px solid var(--border-muted) !important; user-select: none; text-align: right; }
 .jdk .expand-line { background: var(--surface-raised); color: var(--accent); cursor: pointer; }
 .jdk .message-line { color: var(--text-faint); }
+.jdk .json-diff-viewer tr td.line-modify:nth-child(-n + 2) { background: #2a1416; }
+.jdk .json-diff-viewer tr td.line-modify:nth-child(n + 3) { background: #0f2317; }
+/* Lines wrap, at word boundaries: the library's `break-all` split keys and
+   values mid-word ("fingerpr" / "int"), which read as broken text. A token
+   with no break in it (a hash, base64) still wraps where it must. */
+.jdk .json-diff-viewer pre { word-break: normal; overflow-wrap: anywhere; }
 .splithdr { display: flex; }
 .splithdr > div { flex: 1; padding: var(--s1) var(--s3); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.05em; }
 /* Git convention: the left/recorded column is the "before" and is tinted red by
@@ -316,6 +334,10 @@ pre.jsonblock.clamped::after { content: ""; position: absolute; left: 0; right: 
   font-family: var(--font-mono); font-size: var(--fs-12); line-height: 1.55;
   color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere;
 }
+.verdict-detail .lead { color: var(--text); }
+.verdict-detail .first-error { color: var(--red-fg); }
+.verdict-detail details { margin-top: var(--s1); }
+.verdict-detail summary { cursor: pointer; color: var(--text-subtle); font-family: var(--font-ui); font-size: var(--fs-11); }
 
 /* ---- buttons that also work on <a> ---- */
 .btn {
@@ -360,6 +382,11 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
    `:last-child` on the link would match every row and erase every divider. */
 .runrowwrap { position: relative; }
 .runrowwrap:last-child .runrow { border-bottom: 0; }
+/* A baseline folded under the pull request run that names it. */
+.runrowwrap.sub .runrow { padding-top: 2px; padding-bottom: var(--s2); font-size: var(--fs-11); }
+.runrowwrap.sub .runrow .rl-when { padding-left: var(--s3); }
+.runrowwrap:has(+ .runrowwrap.sub) .runrow { border-bottom: 0; }
+.fold-toggle { display: inline-flex; align-items: center; gap: var(--s1); cursor: pointer; }
 .rl-kill {
   position: absolute; z-index: 1; right: var(--s3); top: 50%; transform: translateY(-50%);
 }
@@ -382,6 +409,7 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 .rhead-id { font-family: var(--font-mono); font-size: var(--fs-19); color: var(--text); letter-spacing: -0.01em; }
 .rhead-facts { display: flex; flex-wrap: wrap; gap: var(--s5); margin: 0; }
 .rhead-facts > div { display: grid; gap: 2px; min-width: 0; }
+.rhead-facts .by { color: var(--text-subtle); }
 .rhead-facts dt { color: var(--text-faint); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; }
 .rhead-facts dd { margin: 0; color: var(--text-muted); font-size: var(--fs-12); max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -434,10 +462,10 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 .fwhat { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); padding: 2px var(--s3) 6px 34px; font-size: var(--fs-11); }
 .fleaf, .uvwhat { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
 .fleaf .jpath, .uvwhat .jpath { color: var(--cyan); }
-.fleaf del, .uvwhat del { background: var(--diff-del-word); color: var(--text); text-decoration: line-through; border-radius: var(--r-xs); padding: 0 3px; }
-.fleaf ins, .uvwhat ins { background: var(--diff-mod-word); color: var(--amber-fg); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.fleaf del, .uvwhat del { background: var(--diff-del-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
+.fleaf ins, .uvwhat ins { background: var(--diff-add-word); color: var(--text); text-decoration: none; border-radius: var(--r-xs); padding: 0 3px; }
 .fmore { color: var(--text-faint); }
-.uvwhat { font-size: var(--fs-11); flex-shrink: 1; overflow: hidden; white-space: nowrap; }
+.uvwhat { font-size: var(--fs-11); flex: 0 1 45%; overflow: hidden; white-space: nowrap; }
 .uvwhat del, .uvwhat ins { overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
 .finding-body { padding: var(--s2) var(--s3) var(--s3) calc(var(--s3) + 16px); display: grid; gap: var(--s2); background: var(--surface); }
 
@@ -645,6 +673,11 @@ main:has(.recintro) { max-width: 1440px; }
 .uv { display: grid; gap: var(--s3); }
 
 .uvtabs { display: flex; gap: var(--s1); flex-wrap: wrap; }
+.uvimpact { display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; margin-bottom: var(--s2); }
+.imp-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; border: 1px solid var(--border-strong); }
+.imp-dot.pr { background: var(--red-fg); border-color: transparent; }
+.imp-dot.shared { background: var(--text-faint); border-color: transparent; }
+.imp-dot.fixed { background: var(--green-fg); border-color: transparent; }
 .uvtab {
   display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
   background: transparent; border: 1px solid var(--border); border-radius: var(--r-sm);
@@ -653,7 +686,8 @@ main:has(.recintro) { max-width: 1440px; }
 }
 .uvtab:hover { background: var(--surface-raised); color: var(--text); }
 .uvtab.active { background: var(--surface-raised); border-color: var(--border-strong); color: var(--text); }
-.uvtab b { font-weight: 600; }
+.uvtab b { font-weight: 600; display: flex; align-items: center; max-width: 40ch; }
+.uvtabname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .uvtab .hint { font-family: var(--font-ui); font-size: var(--fs-11); }
 
 .uvexpl { margin: 0; color: var(--text-subtle); font-size: var(--fs-12); max-width: 96ch; }
@@ -667,6 +701,7 @@ main:has(.recintro) { max-width: 1440px; }
   color: var(--text-subtle); font-size: var(--fs-12); line-height: 1.6;
 }
 .uvhidden b { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.uvhidden summary { cursor: pointer; }
 .uvunattr details { margin-bottom: var(--s1); }
 .uvunattr summary { cursor: pointer; color: var(--text-subtle); font-size: var(--fs-12); }
 .uvunattr summary:hover { color: var(--text); }
@@ -686,8 +721,11 @@ main:has(.recintro) { max-width: 1440px; }
 .fieldtbl tr.fvolatile td.val { color: var(--text-subtle); }
 
 /* ---- the two panes ---- */
-.uvbody { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--s3); align-items: start; }
-@media (max-width: 1180px) { .uvbody { grid-template-columns: minmax(0, 1fr); } }
+.uvbody { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: var(--s3); align-items: start; }
+@media (max-width: 1000px) {
+  .uvbody { grid-template-columns: minmax(0, 1fr); }
+  .uvdetail { position: static; max-height: none; }
+}
 
 .uvtree {
   border: 1px solid var(--border); border-radius: var(--r-md);
@@ -716,7 +754,7 @@ main:has(.recintro) { max-width: 1440px; }
 .uvrow.m-environmental { border-left-color: var(--border-strong); }
 
 .uvindent { flex-shrink: 0; }
-.uvname { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.uvname { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 6ch; }
 .uvn { color: var(--text-faint); font-size: var(--fs-11); flex-shrink: 0; }
 .uvhid { color: var(--text-faint); font-size: var(--fs-11); background: var(--surface-overlay); border-radius: var(--r-xs); padding: 0 5px; flex-shrink: 0; }
 .uvdur { width: 66px; text-align: right; font-size: var(--fs-11); font-variant-numeric: tabular-nums; color: var(--text-faint); flex-shrink: 0; }
@@ -732,6 +770,34 @@ main:has(.recintro) { max-width: 1440px; }
 .mchip.m-field-diff { background: rgba(248,81,73,0.16); color: var(--red-fg); font-weight: 600; }
 .mchip.m-missing-span { background: rgba(248,81,73,0.10); color: var(--red-fg); }
 .mchip.m-novel-span { background: rgba(210,153,34,0.14); color: var(--amber-fg); }
+
+/* ---- the pull request's layer ---- */
+.pr-word { color: var(--red-fg); font-weight: 600; }
+.uvrow.pr-pr { border-left-color: var(--red); }
+.uvrow.pr-pr .uvname { color: var(--text); font-weight: 600; }
+.uvrow.pr-shared .uvname, .uvrow.pr-fixed .uvname { color: var(--text-subtle); }
+.prchip { font-size: var(--fs-11); border-radius: var(--r-pill); padding: 0 7px; font-family: var(--font-ui); flex-shrink: 0; white-space: nowrap; }
+.prchip.p-pr { background: rgba(248,81,73,0.18); color: var(--red-fg); font-weight: 600; }
+.prchip.p-shared { background: var(--surface-overlay); color: var(--text-faint); }
+.prchip.p-fixed { background: rgba(63,185,80,0.14); color: var(--green-fg); }
+.prstory { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--r-sm); padding: var(--s2) var(--s3); margin: var(--s2) 0 var(--s3); display: grid; gap: var(--s3); background: var(--surface-raised); }
+.prstory.p-pr { border-left-color: var(--red); }
+.prstep { display: grid; gap: var(--s2); }
+.prstep + .prstep { border-top: 1px solid var(--border-muted); padding-top: var(--s3); }
+.prhead { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; font-family: var(--font-mono); font-size: var(--fs-12); }
+.prsides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); margin: 0; }
+.prsides > div { background: var(--surface); border: 1px solid var(--border-muted); border-radius: var(--r-sm); padding: var(--s1) var(--s2); }
+.prsides dt { color: var(--text-faint); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; }
+.prsides dd { margin: 0; color: var(--text-muted); font-size: var(--fs-12); }
+.prsides dd.hot { color: var(--red-fg); font-weight: 600; }
+.prverdict { margin: 0; color: var(--text); font-size: var(--fs-12); }
+.prargs { display: grid; gap: var(--s1); }
+.prfirst { margin: 0; font-size: var(--fs-12); color: var(--text); overflow-wrap: anywhere; }
+.prstory .jpath, .prstory code { overflow-wrap: anywhere; word-break: break-word; }
+.prstory { min-width: 0; }
+.uvdsub { margin: 0 0 var(--s1); color: var(--text-faint); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+button.linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
+button.linkish:hover { text-decoration: underline; }
 
 /* Presence is per-side EVIDENCE, never a claim about whether a span ran. */
 .presdot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
@@ -1049,11 +1115,9 @@ main:has(.recintro) { max-width: 1440px; }
    ========================================================================== */
 .delta-panel { display: grid; gap: var(--s3); margin-bottom: var(--s5); }
 .delta-panel > h2 { margin: 0; }
-.delta-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--s2); }
-.delta-facts .fact { background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--r-sm); padding: var(--s2) var(--s3); display: grid; gap: 2px; min-width: 0; }
-.delta-facts .fact b { color: var(--text-faint); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; font-size: var(--fs-11); }
-.delta-facts .fact .v { color: var(--text); overflow-wrap: anywhere; }
-.delta-facts .fact .s { color: var(--text-subtle); font-size: var(--fs-11); overflow-wrap: anywhere; }
+.delta-facts { margin: 0; color: var(--text-muted); font-size: var(--fs-12); }
+.delta-facts b { color: var(--text); font-weight: 500; }
+.delta-facts .seal { display: block; color: var(--text-faint); font-size: var(--fs-11); margin-top: 2px; }
 .rchip.good { background: rgba(63,185,80,0.14); color: var(--green-fg); }
 .rchip.bad { background: rgba(248,81,73,0.14); color: var(--red-fg); }
 .delta-headline { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); padding: var(--s3) var(--s4); display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: var(--s3) var(--s5); align-items: center; }

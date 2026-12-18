@@ -38,6 +38,7 @@ use super::k8s::{InClusterConfig, KubeApi, KubeTransport, UreqTransport};
 use super::launch::{resume_job, RUN_ID_LABEL};
 use super::reconcile::{env_secs, run_jobs_from_items, ReconcileRun, RunJob};
 use crate::lifecycle::StoreCtx;
+use crate::{HarnessRoot, Run, RunStatus};
 use deja_store::Store;
 
 /// How often the loop runs a pass (override: `DEJA_SCHEDULER_INTERVAL_SECS`).
@@ -77,8 +78,14 @@ pub enum SchedulerAction {
         job_name: String,
         reason: String,
     },
-    /// Leave it queued this pass.
-    Wait { run_id: String, reason: String },
+    /// Leave it queued this pass. `stage` is what the run shows as its live
+    /// stage: the reason without the seconds, so it changes only when the
+    /// run's place in the queue or the pool's occupancy does.
+    Wait {
+        run_id: String,
+        reason: String,
+        stage: String,
+    },
     /// It has waited past the deadline; fail it and delete its Job.
     Expire {
         run_id: String,
@@ -157,10 +164,82 @@ pub fn schedule(
                         run.age.as_secs(),
                         position + 1
                     ),
+                    stage: format!(
+                        "queued at position {} ({running} of {capacity} running)",
+                        position + 1
+                    ),
                 }
             }
         })
         .collect()
+}
+
+/// The live run records (`{root}/runs/{run_id}.json`) the run page reads its
+/// stage from, and the lock every writer of those records takes so a
+/// read-modify-write cannot drop another one's change.
+#[derive(Clone)]
+pub struct LiveRecords {
+    pub root: Arc<HarnessRoot>,
+    pub lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The stage a queued run is created with, and the prefix of every stage this
+/// scheduler writes. A run whose stage does not start with it has been taken
+/// over by its runner, and the scheduler no longer speaks for it.
+const QUEUED_STAGE: &str = "queued";
+
+/// The stage a run shows between its Job's resume and its runner's first
+/// stage: the pod still has to be scheduled and pull its image.
+const STARTING_STAGE: &str = "starting";
+
+/// Set a queued run's live stage to `stage`, and say whether the record
+/// changed and so must be written.
+///
+/// Only a run that is still pending and whose stage is still the scheduler's
+/// own is touched: once the runner reports a stage of its own, or the run is
+/// settled, a queue position would be stale news written over a real one. An
+/// unchanged stage is not written at all, so a run that waits for an hour
+/// costs a write per move in the queue rather than one per pass.
+fn set_queued_stage(run: &mut Run, stage: &str, now_ms: u64) -> bool {
+    let scheduler_owned = run
+        .stage
+        .as_deref()
+        .is_none_or(|s| s.starts_with(QUEUED_STAGE));
+    if run.status != RunStatus::Pending || !scheduler_owned || run.stage.as_deref() == Some(stage) {
+        return false;
+    }
+    run.stage = Some(stage.to_owned());
+    run.step = 0;
+    run.steps_total = 0;
+    run.stage_updated_ms = now_ms;
+    true
+}
+
+/// Write `stage` as a queued run's live stage, under the records' lock, when
+/// [`set_queued_stage`] says it changed. Best-effort, like the run's log line:
+/// a record that cannot be read or written costs the display, never the run.
+async fn show_stage(live: &LiveRecords, run_id: &str, stage: &str) {
+    let _guard = live.lock.lock().await;
+    let path = live.root.run_path(run_id);
+    let (run_id, stage) = (run_id.to_owned(), stage.to_owned());
+    // File I/O off the async workers, so holding the lock never stalls the runtime.
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut run: Run = match crate::read_json(&path) {
+            Ok(run) => run,
+            // No live record (not yet written, or swept): nothing to show, and no line every pass.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("scheduler: {run_id}: read live record: {e}");
+                return;
+            }
+        };
+        if set_queued_stage(&mut run, &stage, crate::now_ms()) {
+            if let Err(e) = crate::write_json(&path, &run) {
+                eprintln!("scheduler: {run_id}: write live stage: {e}");
+            }
+        }
+    })
+    .await;
 }
 
 /// Spawn the scheduler loop. Does nothing when `capacity == 0` (no scheduling —
@@ -168,6 +247,7 @@ pub fn schedule(
 /// absent is indistinguishable from one that is stuck.
 pub fn spawn(
     store: Arc<Store>,
+    live: LiveRecords,
     incluster: InClusterConfig,
     cfg: K8sExecutorConfig,
     capacity: usize,
@@ -203,13 +283,14 @@ pub fn spawn(
         max_wait.as_secs()
     );
     tokio::spawn(run_loop(
-        store, api, incluster, cfg, capacity, max_wait, interval,
+        store, live, api, incluster, cfg, capacity, max_wait, interval,
     ));
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_loop<T>(
     store: Arc<Store>,
+    live: LiveRecords,
     api: Arc<KubeApi<T>>,
     incluster: InClusterConfig,
     cfg: K8sExecutorConfig,
@@ -220,7 +301,7 @@ async fn run_loop<T>(
     T: KubeTransport + Send + Sync + 'static,
 {
     loop {
-        scheduler_pass(&store, &api, &incluster, &cfg, capacity, max_wait).await;
+        scheduler_pass(&store, &live, &api, &incluster, &cfg, capacity, max_wait).await;
         tokio::time::sleep(interval).await;
     }
 }
@@ -230,6 +311,7 @@ async fn run_loop<T>(
 /// skipping one.
 async fn scheduler_pass<T>(
     store: &Arc<Store>,
+    live: &LiveRecords,
     api: &Arc<KubeApi<T>>,
     incluster: &InClusterConfig,
     cfg: &K8sExecutorConfig,
@@ -288,9 +370,14 @@ async fn scheduler_pass<T>(
                 reason,
             } => {
                 started += 1;
-                start_run(api, incluster, cfg, run_id, job_name, reason, store).await;
+                if start_run(api, incluster, cfg, run_id, job_name, reason, store).await {
+                    show_stage(live, run_id, STARTING_STAGE).await;
+                }
             }
-            SchedulerAction::Wait { .. } => waiting += 1,
+            SchedulerAction::Wait { run_id, stage, .. } => {
+                waiting += 1;
+                show_stage(live, run_id, stage).await;
+            }
             SchedulerAction::Expire {
                 run_id,
                 job_name,
@@ -313,7 +400,7 @@ async fn scheduler_pass<T>(
     );
 }
 
-/// Resume one Job and take up watching it.
+/// Resume one Job and take up watching it. True when the Job was resumed.
 ///
 /// The resume is the whole start: the Job already holds everything the run
 /// needs. The watcher that follows is the same infra safety net a direct launch
@@ -327,7 +414,8 @@ async fn start_run<T>(
     job_name: &str,
     reason: &str,
     store: &Arc<Store>,
-) where
+) -> bool
+where
     T: KubeTransport + Send + Sync + 'static,
 {
     let api_for_resume = api.clone();
@@ -349,6 +437,7 @@ async fn start_run<T>(
                 Some((tokio::runtime::Handle::current(), store.clone())),
             );
             crate::api::runs::watch_k8s_run(run_id, job_name, ctx, incluster.clone(), cfg.clone());
+            true
         }
         // A resume that fails is NOT terminal for the run: the Job is still
         // there, still suspended, and the next pass tries again. Only the queue
@@ -356,11 +445,17 @@ async fn start_run<T>(
         // a transient apiserver error. Measured on sbx: fifteen runs sat through
         // ~90s of 403s and then started themselves the moment the permission
         // landed, having burned no deadline and held no node.
-        Ok(Err(e)) => eprintln!(
-            "scheduler: {run_id}: resume {job_name} failed: {e} — will retry{}",
-            missing_patch_hint(&e)
-        ),
-        Err(e) => eprintln!("scheduler: {run_id}: resume task join failed: {e} — will retry"),
+        Ok(Err(e)) => {
+            eprintln!(
+                "scheduler: {run_id}: resume {job_name} failed: {e} — will retry{}",
+                missing_patch_hint(&e)
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("scheduler: {run_id}: resume task join failed: {e} — will retry");
+            false
+        }
     }
 }
 
@@ -613,6 +708,103 @@ mod tests {
         ] {
             assert_eq!(missing_patch_hint(&other), "", "{other:?}");
         }
+    }
+
+    fn queued_run(stage: &str) -> Run {
+        Run {
+            run_id: "q".to_owned(),
+            spec: serde_json::from_value(serde_json::json!({
+                "mode": "replay",
+                "candidate_spec": { "kind": "prebuilt_image", "image": "img:abc123" },
+            }))
+            .expect("a minimal replay spec"),
+            status: RunStatus::Pending,
+            recording_id: None,
+            candidate_image: None,
+            failure_reason: None,
+            stage: Some(stage.to_owned()),
+            step: 0,
+            steps_total: 0,
+            stage_updated_ms: 1,
+        }
+    }
+
+    fn wait_stage(runs: &[ReconcileRun], jobs: &[RunJob], capacity: usize) -> String {
+        match &schedule(runs, jobs, capacity, MAX_WAIT)[..] {
+            [SchedulerAction::Wait { stage, .. }] => stage.clone(),
+            other => panic!("expected one wait: {other:?}"),
+        }
+    }
+
+    /// The queue position is the run's live stage, written when it CHANGES:
+    /// the seconds counter alone is not a change, a move in the queue or in
+    /// the pool's occupancy is.
+    #[test]
+    fn a_queued_runs_stage_is_written_only_when_its_place_changes() {
+        let busy = [
+            job("a", false, None),
+            job("b", false, None),
+            job("q", true, None),
+        ];
+        let first = wait_stage(&[run("q", 40)], &busy, CAPACITY);
+        assert_eq!(first, "queued at position 1 (2 of 2 running)");
+
+        let mut live = queued_run("queued");
+        assert!(set_queued_stage(&mut live, &first, 10), "first position");
+        assert_eq!(
+            (live.stage.as_deref(), live.step, live.steps_total),
+            (Some(first.as_str()), 0, 0)
+        );
+        assert_eq!(live.stage_updated_ms, 10);
+
+        // Fifty seconds later, nothing else moved: no write.
+        let later = wait_stage(&[run("q", 90)], &busy, CAPACITY);
+        assert!(!set_queued_stage(&mut live, &later, 20), "{later}");
+        assert_eq!(live.stage_updated_ms, 10);
+
+        // An older run joins the queue ahead of it: its position changes.
+        let actions = schedule(
+            &[run("p", 120), run("q", 90)],
+            &[
+                job("a", false, None),
+                job("b", false, None),
+                job("p", true, None),
+                job("q", true, None),
+            ],
+            CAPACITY,
+            MAX_WAIT,
+        );
+        let SchedulerAction::Wait { stage, .. } = &actions[1] else {
+            panic!("expected q to wait: {actions:?}");
+        };
+        assert_eq!(stage, "queued at position 2 (2 of 2 running)");
+        assert!(set_queued_stage(&mut live, stage, 30));
+
+        // The pool's occupancy changes: so does the stage.
+        let bigger = wait_stage(&[run("q", 95)], &busy, 1);
+        assert_eq!(bigger, "queued at position 1 (2 of 1 running)");
+        assert!(set_queued_stage(&mut live, &bigger, 40));
+        assert_eq!(live.stage_updated_ms, 40);
+    }
+
+    /// Once the runner speaks for the run, or the run is settled, the
+    /// scheduler's queue position would overwrite real news with stale.
+    #[test]
+    fn a_stage_the_runner_owns_is_never_overwritten() {
+        let mut started = queued_run("resolve recording");
+        assert!(!set_queued_stage(&mut started, "starting", 5));
+        assert_eq!(started.stage.as_deref(), Some("resolve recording"));
+
+        let mut settled = queued_run("queued at position 1 (2 of 2 running)");
+        settled.status = RunStatus::Failed;
+        assert!(!set_queued_stage(&mut settled, "starting", 5));
+
+        let mut resumed = queued_run("queued at position 1 (2 of 2 running)");
+        assert!(set_queued_stage(&mut resumed, STARTING_STAGE, 5));
+        assert!(
+            !set_queued_stage(&mut resumed, "queued at position 1 (2 of 2 running)", 6),
+            "a resumed run does not go back in the queue"
+        );
     }
 
     /// Capacity 0 is how scheduling is turned off, so it must start nothing even
