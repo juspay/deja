@@ -846,7 +846,7 @@ export default function ReportPage() {
             </div>
           </details>
 
-          <details className="delta-box">
+          <details className="delta-box report-fold">
             <summary className="head"><span className="t">Recording comparison diagnostics</span><span className="c">findings, requests and boundaries against the recording</span></summary>
             <div className="body">
             <h3>Findings against the recording</h3>
