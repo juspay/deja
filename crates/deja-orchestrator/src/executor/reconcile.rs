@@ -130,6 +130,8 @@ pub struct Restarted {
     pub last_reason: Option<String>,
     /// `lastState.terminated.exitCode`.
     pub last_exit_code: Option<i64>,
+    /// `lastState.terminated.signal`, when the runtime reports one.
+    pub last_signal: Option<i64>,
 }
 
 /// An init container stuck in a waiting state it will not leave by itself.
@@ -201,6 +203,9 @@ pub fn run_pods_from_items(items: &[Value], label_key: &str) -> Vec<RunPod> {
                         last_exit_code: c
                             .pointer("/lastState/terminated/exitCode")
                             .and_then(Value::as_i64),
+                        last_signal: c
+                            .pointer("/lastState/terminated/signal")
+                            .and_then(Value::as_i64),
                     })
                 })
                 .collect();
@@ -249,27 +254,53 @@ pub fn pod_trouble(pod: &RunPod) -> Option<PodTrouble> {
 /// The failure a [`PodTrouble`] settles the run with. Written here, once, so
 /// the run's `failure_reason` explains itself without a reader having to go and
 /// find the pod — which by then is usually gone.
-pub fn pod_trouble_reason(pod_name: &str, trouble: &PodTrouble) -> String {
+///
+/// The FIRST sentence is the outcome, short and self-contained, because the
+/// run list truncates this text: whatever comes after it may never be read.
+/// The pod, the detail and the why follow. Substrings other readers may key on
+/// are kept from the earlier wording: `restarted N time(s) during the run`,
+/// `last exit: <reason>, code <n>`, `COLD`, `cannot start (`.
+///
+/// `first_error` is the line [`crash_headline`] picks from the restarted
+/// container's previous log ([`crash_lines`], already filtered and redacted),
+/// if one was read. It closes the text as `First error: <line>`.
+pub fn pod_trouble_reason(
+    pod_name: &str,
+    trouble: &PodTrouble,
+    first_error: Option<&str>,
+) -> String {
     match trouble {
-        PodTrouble::Restarted(r) => format!(
-            "pod {pod_name}: container '{}' restarted {} time(s) during the run{}. A restarted \
-             container comes back COLD — its in-process state is empty, and a restarted store \
-             sidecar loses what the runner seeded into it — so the rest of the replay would \
-             diverge at boundaries the candidate never touched. Failing the run rather than \
-             scoring those divergences",
-            r.container,
-            r.count,
-            match (&r.last_reason, r.last_exit_code) {
-                (Some(reason), Some(code)) => format!(" (last exit: {reason}, code {code})"),
-                (Some(reason), None) => format!(" (last exit: {reason})"),
-                (None, Some(code)) => format!(" (last exit code {code})"),
-                (None, None) => String::new(),
+        PodTrouble::Restarted(r) => {
+            let mut text = format!(
+                "{} {}; the run stopped before scoring. Pod {pod_name}: container '{}' \
+                 restarted {} time(s) during the run{}. A restarted container comes back COLD — \
+                 its in-process state is empty, and a restarted store sidecar loses what the \
+                 runner seeded into it — so the rest of the replay would diverge at boundaries \
+                 the candidate never touched. Failing the run rather than scoring those \
+                 divergences.",
+                container_subject(&r.container),
+                restart_outcome(r),
+                r.container,
+                r.count,
+                match (&r.last_reason, r.last_exit_code) {
+                    (Some(reason), Some(code)) => format!(" (last exit: {reason}, code {code})"),
+                    (Some(reason), None) => format!(" (last exit: {reason})"),
+                    (None, Some(code)) => format!(" (last exit code {code})"),
+                    (None, None) => String::new(),
+                }
+            );
+            if let Some(line) = first_error {
+                text.push_str(&format!(" First error: {line}"));
             }
-        ),
+            text
+        }
         PodTrouble::BlockedInit(b) => format!(
-            "pod {pod_name}: init container '{}' cannot start ({}{}). The runner does not start \
-             until every init container has, so nothing would report this run until its \
-             activeDeadlineSeconds expires",
+            "{} cannot start ({}); the run stopped before the replay began. Pod {pod_name}: \
+             init container '{}' cannot start ({}{}). The runner does not start until every \
+             init container has, so nothing would report this run until its \
+             activeDeadlineSeconds expires.",
+            container_subject(&b.container),
+            b.reason,
             b.container,
             b.reason,
             if b.message.is_empty() {
@@ -278,6 +309,281 @@ pub fn pod_trouble_reason(pod_name: &str, trouble: &PodTrouble) -> String {
                 format!(": {}", b.message)
             }
         ),
+    }
+}
+
+/// The sentence subject for a container. The container named `candidate` runs
+/// whichever image the run is testing — main's own on a baseline run — so it is
+/// named as a container, never as "this PR".
+fn container_subject(container: &str) -> String {
+    if container == "candidate" {
+        "Candidate container".to_owned()
+    } else {
+        format!("Container '{container}'")
+    }
+}
+
+/// How the previous life ended, as the verb phrase of the lead sentence. A clean
+/// exit is still a restart but must not read like a crash, and an OOM kill sends
+/// the reader to a memory limit rather than to the code.
+fn restart_outcome(r: &Restarted) -> String {
+    let verb = match (r.last_reason.as_deref(), r.last_exit_code, r.last_signal) {
+        (None, None, None) => return format!("restarted {}× (previous exit unknown)", r.count),
+        (Some("OOMKilled"), ..) => "was OOMKilled",
+        (Some("Completed"), ..) | (_, Some(0), _) => "exited cleanly",
+        _ => "crashed",
+    };
+    let detail: Vec<String> = r
+        .last_reason
+        .iter()
+        .filter(|reason| *reason != "OOMKilled")
+        .cloned()
+        .chain(r.last_exit_code.map(|c| format!("exit {c}")))
+        .chain(r.last_signal.map(|s| format!("signal {s}")))
+        .collect();
+    if detail.is_empty() {
+        format!("{verb}, restarted {}×", r.count)
+    } else {
+        format!("{verb} ({}), restarted {}×", detail.join(", "), r.count)
+    }
+}
+
+/// Lines of a crashed container's previous log worth keeping: at most this many.
+const CRASH_LINES_MAX: usize = 10;
+/// Each kept line is cut to this many characters (after redaction).
+const CRASH_LINE_MAX_CHARS: usize = 300;
+/// What replaces a redacted secret.
+const REDACTED: &str = "<redacted>";
+
+/// The error-looking lines of a crashed container's previous log, filtered,
+/// redacted and capped — the ONLY form in which that log is kept.
+///
+/// A container that dies at boot often prints its configuration on the way
+/// down, secrets included, so the raw tail is never stored. What survives:
+///   * lines that look like a failure (`panicked at`, `error`, `fatal`, any
+///     case). A modern Rust panic prints `panicked at file:line:col:` and puts
+///     the message on the NEXT line, so that line is joined on;
+///   * with secrets redacted by [`redact_secrets`] BEFORE truncation — cutting
+///     first could drop the `@` of `user:pass@` and leave the password bare;
+///   * each cut to [`CRASH_LINE_MAX_CHARS`] characters, and only the LAST
+///     [`CRASH_LINES_MAX`] of them: the crash is at the end of the previous life.
+pub fn crash_lines(raw: &str) -> Vec<String> {
+    let lines: Vec<String> = raw.lines().map(strip_ansi).collect();
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("panicked at") || lower.contains("error") || lower.contains("fatal") {
+            let mut text = line.to_owned();
+            if lower.contains("panicked at") && text.ends_with(':') {
+                if let Some(next) = lines.get(i + 1) {
+                    text = format!("{text} {}", next.trim());
+                    i += 1;
+                }
+            }
+            kept.push(truncate_chars(&redact_secrets(&text), CRASH_LINE_MAX_CHARS));
+        }
+        i += 1;
+    }
+    let skip = kept.len().saturating_sub(CRASH_LINES_MAX);
+    kept.split_off(skip)
+}
+
+/// The line the failure message quotes: the panic if there is one — that is the
+/// crash itself, where an `ERROR` line before it may be routine — else the first.
+pub fn crash_headline(kept: &[String]) -> Option<&str> {
+    kept.iter()
+        .find(|l| l.contains("panicked at"))
+        .or_else(|| kept.first())
+        .map(String::as_str)
+}
+
+/// Redact the obvious secrets in one log line. Pure; over-redacts rather than
+/// under. Two rules:
+///   * URL credentials: `scheme://user:pass@host` → `scheme://<redacted>@host`
+///     (everything up to the LAST `@` before whitespace or a quote, so a
+///     password with an `@` or `/` in it is still covered);
+///   * the value after a secret-looking key — a key containing `password`,
+///     `passwd`, `secret`, `token`, `authorization`, `credential`, `cookie`, or
+///     ending in `key` (`api_key`, `ADMIN_API_KEY`, `x-api-key`), case-blind —
+///     in `k=v`, `k: v`, `k = "v"`, JSON `"k": "v"` and escaped JSON
+///     `\"k\":\"v\"` forms. A bare value runs to whitespace or a quote; a
+///     `Bearer <t>` (or `Basic`/`Token`/`Digest`) value is redacted whole,
+///     scheme word included.
+pub fn redact_secrets(line: &str) -> String {
+    redact_key_values(&redact_url_credentials(line))
+}
+
+fn redact_url_credentials(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let segment = &tail[..end];
+        match segment.rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED);
+                out.push_str(&segment[at..]);
+            }
+            None => out.push_str(segment),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "authorization",
+        "credential",
+        "cookie",
+    ]
+    .iter()
+    .any(|p| k.contains(p))
+        || k.ends_with("key")
+        || matches!(k.as_str(), "pwd" | "pass" | "auth")
+}
+
+/// Ends a bare (unquoted) value: whitespace or a quote, nothing else. A secret
+/// can hold `,` `&` `)` `;` — stopping there would leave its tail behind — so a
+/// bare value runs on and may take a trailing `,` or `&x=1` with it.
+fn ends_bare_value(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'')
+}
+
+/// The byte span of the value following a key that ends at `j`, if a
+/// separator and a non-empty value follow. All delimiters are ASCII, so every
+/// index returned is a char boundary.
+fn value_span(s: &str, mut j: usize) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let at = |j: usize| b.get(j).copied();
+    // The key's own closing quote: `"k"`, `'k'` or escaped `\"k\"`.
+    if s[j..].starts_with("\\\"") {
+        j += 2;
+    } else if matches!(at(j), Some(b'"' | b'\'')) {
+        j += 1;
+    }
+    while matches!(at(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    // `=` but not `==`/`=>`; `:` but not `::`.
+    match (at(j), at(j + 1)) {
+        (Some(b'='), Some(b'=' | b'>')) | (Some(b':'), Some(b':')) => return None,
+        (Some(b'=' | b':'), _) => j += 1,
+        _ => return None,
+    }
+    while matches!(at(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    let (start, end) = if s[j..].starts_with("\\\"") {
+        let start = j + 2;
+        (
+            start,
+            s[start..].find("\\\"").map_or(s.len(), |e| start + e),
+        )
+    } else if let Some(q @ (b'"' | b'\'')) = at(j) {
+        let start = j + 1;
+        (
+            start,
+            s[start..].find(q as char).map_or(s.len(), |e| start + e),
+        )
+    } else {
+        let mut end = j;
+        while at(end).is_some_and(|c| !ends_bare_value(c)) {
+            end += 1;
+        }
+        // Debug output wraps the value: `password: Some("x")`. Take the quoted
+        // part too, or the scan would stop at the quote and leave `x` behind.
+        if let (true, Some(q @ (b'"' | b'\''))) = (s[j..end].ends_with('('), at(end)) {
+            end = s[end + 1..]
+                .find(q as char)
+                .map_or(s.len(), |e| end + 1 + e);
+        }
+        // `Authorization: Bearer <token>`, `access_token: Bearer <token>`: the
+        // token is the secret, not the scheme word, so take the next word too.
+        let scheme = s[j..end].to_ascii_lowercase();
+        if matches!(scheme.as_str(), "bearer" | "basic" | "token" | "digest")
+            && at(end) == Some(b' ')
+        {
+            end += 1;
+            while at(end).is_some_and(|c| !ends_bare_value(c)) {
+                end += 1;
+            }
+        }
+        (j, end)
+    };
+    (end > start).then_some((start, end))
+}
+
+fn redact_key_values(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if !is_key_byte(b[i]) || (i > 0 && is_key_byte(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_key_byte(b[i]) {
+            i += 1;
+        }
+        let key = &s[start..i];
+        if !is_secret_key(key) {
+            continue;
+        }
+        if let Some((vs, ve)) = value_span(s, i) {
+            out.push_str(&s[copied..vs]);
+            out.push_str(REDACTED);
+            copied = ve;
+            i = ve;
+        }
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+/// Drop ANSI escape sequences (`ESC [ ... final`), which colored log output
+/// carries and which would otherwise land in the failure text as noise.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &s[..cut]),
+        None => s.to_owned(),
     }
 }
 
@@ -567,7 +873,15 @@ async fn reconcile_pass<T>(
                 continue; // a pull can fail once and recover; wait one more pass
             }
         }
-        let reason = pod_trouble_reason(&pod.pod_name, &trouble);
+        // Read the crashed life's error lines BEFORE settling and reclaiming:
+        // reclaim deletes the pod, and with it the only copy of that log.
+        let first_error = match &trouble {
+            PodTrouble::Restarted(r) => {
+                capture_crash_lines(store, api, cfg, &pod.run_id, &pod.pod_name, r).await
+            }
+            PodTrouble::BlockedInit(_) => None,
+        };
+        let reason = pod_trouble_reason(&pod.pod_name, &trouble, first_error.as_deref());
         eprintln!("reconcile: {}: {reason}", pod.run_id);
         settle(store, &pod.run_id, false, &reason).await;
         blocked_since.remove(&pod.run_id);
@@ -576,6 +890,92 @@ async fn reconcile_pass<T>(
         // being reported here.
         reclaim(api, cfg, &pod.run_id).await;
     }
+}
+
+/// How many lines of a restarted container's previous log are read.
+const CRASH_LOG_TAIL_LINES: u32 = 50;
+/// How long the previous-log read may take before the run is failed without it.
+/// The kube transport sets no timeout of its own.
+const CRASH_LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// The run-log stage the kept lines are written under, as one chunk at
+/// [`CRASH_LOG_SEQ`]. A repeat write is dropped by the store's
+/// `ON CONFLICT DO NOTHING` on (run, stage, seq).
+const CRASH_LOG_STAGE: &str = "reconcile";
+/// 1, not 0: the logs endpoint returns `seq > after_seq` and `after_seq`
+/// defaults to 0, so a seq-0 chunk is invisible to a plain read.
+const CRASH_LOG_SEQ: i64 = 1;
+
+/// Read the restarted container's PREVIOUS log, keep only its filtered and
+/// redacted error lines ([`crash_lines`]), write those to the run's log, and
+/// return the line the failure message quotes.
+///
+/// Best effort: a pod already gone, a missing permission or a slow apiserver
+/// all mean `None`, and the run fails exactly as it would have without this.
+///
+/// RBAC: this is a `get` on the `pods/log` subresource in the jobs namespace —
+/// the same grant [`super::launch::collect_pod_diagnostics`] already needs.
+/// The orchestrator's Role is not defined in this repository; it lives with the
+/// deployment.
+async fn capture_crash_lines<T>(
+    store: &Store,
+    api: &Arc<KubeApi<T>>,
+    cfg: &K8sExecutorConfig,
+    run_id: &str,
+    pod_name: &str,
+    restarted: &Restarted,
+) -> Option<String>
+where
+    T: KubeTransport + Send + Sync + 'static,
+{
+    let api_for_log = api.clone();
+    let (ns, pod, container) = (
+        cfg.jobs_namespace.clone(),
+        pod_name.to_owned(),
+        restarted.container.clone(),
+    );
+    let fetch = tokio::task::spawn_blocking(move || {
+        api_for_log.pod_previous_logs(&ns, &pod, &container, CRASH_LOG_TAIL_LINES)
+    });
+    let raw = match tokio::time::timeout(CRASH_LOG_FETCH_TIMEOUT, fetch).await {
+        Ok(Ok(Ok(raw))) => raw,
+        Ok(Ok(Err(e))) => {
+            eprintln!(
+                "reconcile: {run_id}: previous log of '{}' unavailable: {e}",
+                restarted.container
+            );
+            return None;
+        }
+        Ok(Err(e)) => {
+            eprintln!("reconcile: {run_id}: previous-log task join failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            eprintln!(
+                "reconcile: {run_id}: previous log of '{}' not read within {}s",
+                restarted.container,
+                CRASH_LOG_FETCH_TIMEOUT.as_secs()
+            );
+            return None;
+        }
+    };
+    let kept = crash_lines(&raw);
+    let header = format!(
+        "container '{}' in pod {pod_name} restarted; error lines from its previous run \
+         (filtered and redacted, the raw output is not kept):",
+        restarted.container
+    );
+    let chunk = if kept.is_empty() {
+        format!("{header} none found in the last {CRASH_LOG_TAIL_LINES} lines")
+    } else {
+        format!("{header}\n{}", kept.join("\n"))
+    };
+    if let Err(e) = store
+        .append_log(run_id, CRASH_LOG_STAGE, CRASH_LOG_SEQ, &chunk)
+        .await
+    {
+        eprintln!("reconcile: {run_id}: log write failed: {e}");
+    }
+    crash_headline(&kept).map(str::to_owned)
 }
 
 /// Delete a failed run's Job and pods; idempotent, so a Job already gone is fine.
@@ -799,11 +1199,110 @@ mod tests {
             panic!("expected Restarted: {trouble:?}");
         };
         assert_eq!((r.container.as_str(), r.count), ("candidate", 2));
-        let reason = pod_trouble_reason(&pods[0].pod_name, &trouble);
+        let reason = pod_trouble_reason(&pods[0].pod_name, &trouble, None);
+        assert!(
+            reason.starts_with(
+                "Candidate container restarted 2× (previous exit unknown); the run stopped \
+                 before scoring. "
+            ),
+            "the outcome must lead: {reason}"
+        );
         assert!(
             reason.contains("deja-replay-r-abc") && reason.to_lowercase().contains("cold"),
             "the failure must name the pod and explain why a restart invalidates the \
              replay: {reason}"
+        );
+    }
+
+    /// The run list truncates the failure text, so the cause has to be in the
+    /// first sentence — the old wording put the exit code ~90 characters in,
+    /// past the cut. Every fact the old text carried is still there, after it.
+    #[test]
+    fn a_crash_leads_with_the_cause_and_keeps_every_fact() {
+        let trouble = PodTrouble::Restarted(Restarted {
+            container: "candidate".into(),
+            count: 2,
+            last_reason: Some("Error".into()),
+            last_exit_code: Some(101),
+            last_signal: None,
+        });
+        let reason = pod_trouble_reason("deja-replay-x-abcde", &trouble, None);
+        assert_eq!(
+            reason,
+            "Candidate container crashed (Error, exit 101), restarted 2×; the run stopped \
+             before scoring. Pod deja-replay-x-abcde: container 'candidate' restarted 2 \
+             time(s) during the run (last exit: Error, code 101). A restarted container comes \
+             back COLD — its in-process state is empty, and a restarted store sidecar loses \
+             what the runner seeded into it — so the rest of the replay would diverge at \
+             boundaries the candidate never touched. Failing the run rather than scoring \
+             those divergences."
+        );
+        let lead = reason.split(". ").next().expect("a first sentence");
+        assert!(lead.len() < 100, "the lead must survive truncation: {lead}");
+    }
+
+    /// The crashed life's first error line rides on the failure itself, last,
+    /// so the dashboard's banner shows it with no extra fetch.
+    #[test]
+    fn the_first_error_line_closes_the_failure() {
+        let trouble = PodTrouble::Restarted(Restarted {
+            container: "candidate".into(),
+            count: 1,
+            last_reason: Some("Error".into()),
+            last_exit_code: Some(101),
+            last_signal: None,
+        });
+        let reason = pod_trouble_reason(
+            "p",
+            &trouble,
+            Some("thread 'main' panicked at src/main.rs:1:1: bad config"),
+        );
+        assert!(
+            reason.ends_with(
+                "those divergences. First error: thread 'main' panicked at src/main.rs:1:1: \
+                 bad config"
+            ),
+            "{reason}"
+        );
+    }
+
+    /// Other containers are named as themselves, and a signal is reported
+    /// when the runtime gives one.
+    #[test]
+    fn a_sidecar_restart_names_its_container_and_signal() {
+        let trouble = PodTrouble::Restarted(Restarted {
+            container: "postgres".into(),
+            count: 3,
+            last_reason: Some("Error".into()),
+            last_exit_code: Some(139),
+            last_signal: Some(11),
+        });
+        let reason = pod_trouble_reason("p", &trouble, None);
+        assert!(
+            reason.starts_with(
+                "Container 'postgres' crashed (Error, exit 139, signal 11), restarted 3×; \
+                 the run stopped before scoring."
+            ),
+            "{reason}"
+        );
+    }
+
+    /// A blocked init leads with its cause too, and keeps the old detail.
+    #[test]
+    fn a_blocked_init_leads_with_the_cause() {
+        let trouble = PodTrouble::BlockedInit(BlockedInit {
+            container: "candidate".into(),
+            reason: "ImagePullBackOff".into(),
+            message: "Back-off pulling image".into(),
+        });
+        let reason = pod_trouble_reason("deja-replay-b", &trouble, None);
+        assert_eq!(
+            reason,
+            "Candidate container cannot start (ImagePullBackOff); the run stopped before the \
+             replay began. Pod deja-replay-b: init container 'candidate' cannot start \
+             (ImagePullBackOff: Back-off pulling image). The runner does not start until \
+             every init container has, so nothing would report this run until its \
+             activeDeadlineSeconds expires."
         );
     }
 
@@ -876,19 +1375,26 @@ mod tests {
         };
         let reason_for = |last: serde_json::Value| {
             let pods = run_pods_from_items(&[pod_json(last)], "deja.run-id");
-            pod_trouble_reason(&pods[0].pod_name, &pod_trouble(&pods[0]).expect("trouble"))
+            pod_trouble_reason(
+                &pods[0].pod_name,
+                &pod_trouble(&pods[0]).expect("trouble"),
+                None,
+            )
         };
 
         let killed =
             reason_for(json!({ "terminated": { "reason": "OOMKilled", "exitCode": 137 } }));
         assert!(
-            killed.contains("OOMKilled") && killed.contains("137"),
+            killed.starts_with("Candidate container was OOMKilled (exit 137), restarted 1×;")
+                && killed.contains("last exit: OOMKilled, code 137"),
             "a killed container must say so: {killed}"
         );
 
         let clean = reason_for(json!({ "terminated": { "reason": "Completed", "exitCode": 0 } }));
         assert!(
-            clean.contains("Completed") && clean.contains("code 0"),
+            clean.starts_with("Candidate container exited cleanly (Completed, exit 0)")
+                && clean.contains("code 0")
+                && !clean.contains("crashed"),
             "a clean exit is still a restart, and must not read like a crash: {clean}"
         );
 
@@ -896,7 +1402,9 @@ mod tests {
         // restart — the run is just as invalid, so it must not be skipped.
         let unknown = reason_for(json!({}));
         assert!(
-            unknown.contains("restarted 1 time(s)") && !unknown.contains("last exit"),
+            unknown.starts_with("Candidate container restarted 1× (previous exit unknown);")
+                && unknown.contains("restarted 1 time(s)")
+                && !unknown.contains("last exit"),
             "an unknown previous life must still report the restart: {unknown}"
         );
     }
@@ -914,6 +1422,7 @@ mod tests {
                 count: 1,
                 last_reason: None,
                 last_exit_code: None,
+                last_signal: None,
             }],
             blocked_init: Some(BlockedInit {
                 container: "candidate".into(),
@@ -989,5 +1498,137 @@ mod tests {
         })];
         let jobs = run_jobs_from_items(&items, RUN_ID_LABEL);
         assert!(jobs.is_empty());
+    }
+
+    // -- crash lines and redaction --------------------------------------------
+
+    /// Every form a boot error prints a secret in loses the value and keeps the key.
+    #[test]
+    fn redaction_covers_the_common_key_value_forms() {
+        let cases = [
+            ("password=fake-pw-1 next", "password=<redacted> next"),
+            (
+                "db password: fake-pw-2, port: 5432",
+                "db password: <redacted> port: 5432",
+            ),
+            ("api_key = \"fake-key-3\"", "api_key = \"<redacted>\""),
+            (
+                r#"{"jwt_secret": "fake-4", "port": 8080}"#,
+                r#"{"jwt_secret": "<redacted>", "port": 8080}"#,
+            ),
+            (
+                r#"{"msg":"{\"token\":\"fake-5\"}"}"#,
+                r#"{"msg":"{\"token\":\"<redacted>\"}"}"#,
+            ),
+            (
+                "Settings { password: Some(\"fake-6\") }",
+                "Settings { password: <redacted>\") }",
+            ),
+            ("ADMIN_API_KEY=fake-7", "ADMIN_API_KEY=<redacted>"),
+            ("x-api-key: fake-8", "x-api-key: <redacted>"),
+            (
+                "Authorization: Bearer fake-9 trailing",
+                "Authorization: <redacted> trailing",
+            ),
+            (
+                "url?client_secret=fake-10&x=1",
+                "url?client_secret=<redacted>",
+            ),
+            (
+                "access_token: Bearer fake-11 trailing",
+                "access_token: <redacted> trailing",
+            ),
+            // A bare secret full of punctuation loses every fragment, not just
+            // the part before the first `,` or `&`.
+            (
+                "DB_PASSWORD=ab,cd&ef)gh;ij}kl]mn tail",
+                "DB_PASSWORD=<redacted> tail",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact_secrets(input), want, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redaction_strips_url_credentials() {
+        assert_eq!(
+            redact_secrets("connect postgres://deja:fake-pw@db.example.com:5432/deja failed"),
+            "connect postgres://<redacted>@db.example.com:5432/deja failed"
+        );
+        // A password holding `@` or `/` is still covered: up to the LAST `@`.
+        assert_eq!(
+            redact_secrets("redis://u:fa/k@e@cache.example.com"),
+            "redis://<redacted>@cache.example.com"
+        );
+        // No credentials, nothing changed.
+        assert_eq!(
+            redact_secrets("GET https://api.example.com/v1/x"),
+            "GET https://api.example.com/v1/x"
+        );
+    }
+
+    /// What is not a secret stays readable: the point is a useful error line.
+    #[test]
+    fn redaction_leaves_ordinary_text_alone() {
+        for line in [
+            "thread 'main' panicked at src/main.rs:12:5:",
+            "ERROR router: missing field `master_enc_key` in [secrets]",
+            "error: x == y, a => b, std::io::Error",
+            "Error: connection refused (os error 111) — ünïcödé",
+        ] {
+            assert_eq!(redact_secrets(line), line);
+        }
+    }
+
+    /// Only error-looking lines survive; a panic's message line is joined on;
+    /// secrets are redacted; ANSI color is dropped.
+    #[test]
+    fn crash_lines_keep_only_redacted_error_lines() {
+        let raw = "\
+            INFO starting with config password=fake-pw-a\n\
+            \u{1b}[31mERROR\u{1b}[0m db: connect postgres://u:fake-pw-b@db.example.com failed\n\
+            some config dump token: fake-tok-c\n\
+            thread 'main' panicked at crates/router/src/main.rs:30:10:\n\
+            called `Result::unwrap()` on an `Err` value: Config(\"bad\")\n\
+            note: run with `RUST_BACKTRACE=1`\n";
+        let kept = crash_lines(raw);
+        assert_eq!(
+            kept,
+            vec![
+                "ERROR db: connect postgres://<redacted>@db.example.com failed".to_owned(),
+                "thread 'main' panicked at crates/router/src/main.rs:30:10: called \
+                 `Result::unwrap()` on an `Err` value: Config(\"bad\")"
+                    .to_owned(),
+            ]
+        );
+        let all = kept.join("\n");
+        for secret in ["fake-pw-a", "fake-pw-b", "fake-tok-c"] {
+            assert!(!all.contains(secret), "{secret} leaked: {all}");
+        }
+        assert_eq!(
+            crash_headline(&kept),
+            Some(kept[1].as_str()),
+            "the panic is the headline"
+        );
+    }
+
+    /// Bounded both ways: the last N lines (the crash is at the end), each cut
+    /// by characters — redacted first, so a cut cannot expose a credential.
+    #[test]
+    fn crash_lines_are_capped_in_count_and_length() {
+        let raw: String = (0..25).map(|i| format!("error {i}\n")).collect();
+        let kept = crash_lines(&raw);
+        assert_eq!(kept.len(), CRASH_LINES_MAX);
+        assert_eq!(kept[0], "error 15");
+        assert_eq!(crash_headline(&kept), Some("error 15"));
+
+        let long = format!("error {}postgres://u:fake-pw@h", "é".repeat(400));
+        let kept = crash_lines(&long);
+        assert_eq!(kept[0].chars().count(), CRASH_LINE_MAX_CHARS + 1); // + the ellipsis
+        assert!(!kept[0].contains("fake-pw"));
+
+        assert!(crash_lines("INFO all good\nDEBUG fine\n").is_empty());
+        assert_eq!(crash_headline(&[]), None);
     }
 }

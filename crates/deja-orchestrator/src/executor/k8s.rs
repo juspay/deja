@@ -205,11 +205,42 @@ impl<T: KubeTransport> KubeApi<T> {
         container: &str,
         tail_lines: u32,
     ) -> Result<String, KubeError> {
-        let req = KubeRequest {
-            method: "GET",
-            path: format!(
+        self.get_log(
+            format!(
                 "/api/v1/namespaces/{ns}/pods/{pod}/log?container={container}&tailLines={tail_lines}"
             ),
+            pod,
+        )
+    }
+
+    /// GET the log of a container's PREVIOUS life (`previous=true`): what a
+    /// container printed before it crashed and was restarted in place. The
+    /// current log of a restarted container starts again from boot and says
+    /// nothing about why it died. `tail_lines` bounds the read; `limitBytes` is
+    /// only a 1 MiB backstop against pathological lines — the kubelet cuts it
+    /// from the END of the tail, which is where the crash is, so it must stay
+    /// far above what `tail_lines` normally returns. Same `pods/log`
+    /// subresource and `get` verb as [`Self::pod_logs`].
+    pub fn pod_previous_logs(
+        &self,
+        ns: &str,
+        pod: &str,
+        container: &str,
+        tail_lines: u32,
+    ) -> Result<String, KubeError> {
+        self.get_log(
+            format!(
+                "/api/v1/namespaces/{ns}/pods/{pod}/log?container={container}&previous=true\
+                 &tailLines={tail_lines}&limitBytes=1048576"
+            ),
+            pod,
+        )
+    }
+
+    fn get_log(&self, path: String, pod: &str) -> Result<String, KubeError> {
+        let req = KubeRequest {
+            method: "GET",
+            path,
             body: None,
             content_type: None,
         };
@@ -667,6 +698,25 @@ mod tests {
         assert_eq!(job_terminal_verdict(&failed), Some(false));
         assert_eq!(job_terminal_verdict(&running), None);
         assert_eq!(job_terminal_verdict(&by_count), Some(true));
+    }
+
+    /// The crashed life's log, not the current one: `previous=true` is the whole
+    /// point, and the read is bounded by lines AND bytes.
+    #[test]
+    fn pod_previous_logs_asks_for_the_previous_container_bounded() {
+        let fake = FakeTransport::new(vec![resp(200, json!("boom\n"))]);
+        let api = KubeApi::new(fake);
+        let out = api
+            .pod_previous_logs("replay-sbx", "p-1", "candidate", 50)
+            .expect("log");
+        assert_eq!(out, "boom\n");
+        let seen = api.transport.seen.borrow();
+        assert_eq!(seen[0].0, "GET");
+        assert_eq!(
+            seen[0].1,
+            "/api/v1/namespaces/replay-sbx/pods/p-1/log?container=candidate&previous=true\
+             &tailLines=50&limitBytes=1048576"
+        );
     }
 
     #[test]
