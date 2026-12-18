@@ -809,6 +809,9 @@ main:has(.recintro) { max-width: 1440px; }
 .killbtn.armed { background: #c93631; color: #fff; border-color: transparent; font-weight: 600; }
 .killbtn.armed:hover { background: #e04a44; color: #fff; }
 .killcancel { padding: 3px 11px; font-size: var(--fs-11); }
+.rerunbtn { padding: 3px 11px; font-size: var(--fs-11); }
+.rerunbtn.armed { background: var(--accent); color: #0d1117; border-color: transparent; font-weight: 600; }
+.rerunbtn.armed:hover { background: var(--accent-hover); color: #0d1117; }
 .killarmed { max-width: 46ch; }
 
 .killnote { margin: 0; font-size: var(--fs-12); line-height: 1.55; color: var(--text-muted); }

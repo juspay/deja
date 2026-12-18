@@ -538,6 +538,10 @@ pub struct RunSpec {
     /// The pull request this run was created for, when the pipeline says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubRef>,
+    /// The failed run this one repeats, when it was created by
+    /// `POST /runs/{id}/rerun`. Displayed; never acted on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<String>,
 }
 
 impl RunSpec {
@@ -613,10 +617,13 @@ impl RunSpec {
 /// (`candidate_sha256`); a guess here would reintroduce exactly the ambiguity
 /// this record exists to remove.
 ///
-/// The shape is [`RunSpec`] plus `expectation` — which is the body
-/// `POST /api/v1/runs` accepts, so a stored row can be posted straight back to
-/// re-run it. `expectation` also has its own column for querying; both are
-/// written by the same insert and neither is ever updated, so they cannot drift.
+/// The shape is [`RunSpec`] plus `expectation`. It is NOT a body to post back
+/// to `POST /api/v1/runs` as it stands: once a group resolves, the store adds
+/// the concrete `recording_id` beside `recording_group`, which the run refuses
+/// as naming both, and a pinned `boundary_policy` is not a caller's to send.
+/// [`RunParams::rerun_spec`] is the one way back to a request.
+/// `expectation` also has its own column for querying; both are written by the
+/// same insert and only `recording_id` and `delta_against` are updated after.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunParams {
     pub mode: RunMode,
@@ -660,6 +667,8 @@ pub struct RunParams {
     /// The pull request this run was created for, when the pipeline says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<String>,
 }
 
 impl RunParams {
@@ -692,6 +701,7 @@ impl RunParams {
             purpose: spec.purpose.clone(),
             label: spec.label.clone(),
             github: spec.github.clone(),
+            rerun_of: spec.rerun_of.clone(),
         }
     }
 
@@ -712,6 +722,41 @@ impl RunParams {
     /// The request as the create endpoint would take it back.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or_default()
+    }
+
+    /// The request that repeats this run, for `POST /runs/{id}/rerun`.
+    ///
+    /// Everything as recorded, with one exception: a GROUP run's row also
+    /// names the recording the group resolved to, and a request naming both
+    /// is refused at the first stage, so a group run posted back verbatim
+    /// fails. The group is what was asked for, so the group is kept.
+    ///
+    /// The pinned `boundary_policy` is kept as well: it is the server's own
+    /// record of what the run was admitted under, not a caller's choice. The
+    /// endpoint refuses the re-run once those rules are no longer the active ones.
+    pub fn rerun_spec(&self, of: &str) -> RunSpec {
+        RunSpec {
+            mode: self.mode,
+            candidate_spec: self.candidate_spec.clone(),
+            system_under_test: self.system_under_test.clone(),
+            candidate_repo: self.candidate_repo.clone(),
+            recording_id: if self.recording_group.is_some() {
+                None
+            } else {
+                self.recording_id.clone()
+            },
+            recording_group: self.recording_group.clone(),
+            s3_source: self.s3_source.clone(),
+            correlation_filter: self.correlation_filter.clone(),
+            workload: self.workload.clone(),
+            scored_span_namespaces: self.scored_span_namespaces.clone(),
+            delta_against: self.delta_against.clone(),
+            boundary_policy: self.boundary_policy.clone(),
+            purpose: self.purpose.clone(),
+            label: self.label.clone(),
+            github: self.github.clone(),
+            rerun_of: Some(of.to_owned()),
+        }
     }
 }
 
@@ -1564,6 +1609,7 @@ mod run_params_tests {
         RunSpec {
             label: None,
             github: None,
+            rerun_of: None,
             delta_against: None,
             boundary_policy: None,
             purpose: None,
@@ -1589,6 +1635,39 @@ mod run_params_tests {
             ]),
             workload: serde_json::Value::Null,
         }
+    }
+
+    /// A stored group run names both the group and what it resolved to; the
+    /// re-run asks for the group alone, or the first stage refuses it.
+    #[test]
+    fn a_rerun_of_a_group_run_names_the_group_only() {
+        let mut spec = replay_spec();
+        spec.s3_source = None;
+        spec.recording_group = Some("abc1234-1217".into());
+        spec.delta_against = Some("rp-sbx-main-1".into());
+        let mut stored = RunParams::resolved(&spec, Some("pass"));
+        stored.recording_id = Some("abc1234-1217".into()); // as set_run_recording leaves it
+        let rerun = stored.rerun_spec("rp-sbx-old");
+        assert_eq!(rerun.recording_group.as_deref(), Some("abc1234-1217"));
+        assert_eq!(rerun.recording_id, None);
+        assert_eq!(rerun.rerun_of.as_deref(), Some("rp-sbx-old"));
+        assert_eq!(rerun.delta_against.as_deref(), Some("rp-sbx-main-1"));
+        assert_eq!(rerun.correlation_filter, stored.correlation_filter);
+        assert_eq!(
+            RunParams::resolved(&rerun, None).rerun_of.as_deref(),
+            Some("rp-sbx-old"),
+            "the link is recorded on the new run's row"
+        );
+    }
+
+    /// A run that named one recording (or an s3 session) keeps naming it.
+    #[test]
+    fn a_rerun_of_a_single_recording_keeps_it() {
+        let mut spec = replay_spec();
+        spec.recording_id = Some("rec-1".into());
+        let rerun = RunParams::resolved(&spec, None).rerun_spec("old");
+        assert_eq!(rerun.recording_id.as_deref(), Some("rec-1"));
+        assert_eq!(rerun.s3_source, spec.s3_source);
     }
 
     #[test]

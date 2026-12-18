@@ -730,6 +730,7 @@ mod tests {
             spec: crate::RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,
@@ -811,6 +812,7 @@ mod tests {
             spec: crate::RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,

@@ -427,23 +427,173 @@ fn capture_diagnostics<T: crate::executor::KubeTransport>(
     run_id: &str,
     ctx: &StoreCtx,
 ) -> Option<String> {
-    let mut cause = None;
-    for (label, body) in
-        collect_pod_diagnostics(api, &cfg.jobs_namespace, run_id, cfg.diagnostics_tail_lines)
-    {
-        // The container-state lines already say WHY — `terminated(OOMKilled,
-        // exit 137)` and the like. They were written to the log and nowhere
-        // else, so `failure_reason` said "job failed (see pod diagnostics)" and
-        // an operator had to go read the log to learn the run was OOMKilled.
-        // Lift the first terminal cause into the failure itself.
-        if cause.is_none() && !label.ends_with(" log") {
-            if let Some(reason) = terminal_cause(&label, &body) {
-                cause = Some(reason);
-            }
-        }
+    let lines =
+        collect_pod_diagnostics(api, &cfg.jobs_namespace, run_id, cfg.diagnostics_tail_lines);
+    for (label, body) in &lines {
         ctx.log("diagnostics", &format!("{label}: {body}"));
     }
-    cause
+    failure_cause(&lines)
+}
+
+/// The cause to lift into the failure, out of the pod's container states.
+///
+/// The container-state lines already say WHY — `terminated(OOMKilled,
+/// exit 137)` and the like. They were written to the log and nowhere else, so
+/// `failure_reason` said "job failed (see pod diagnostics)" and an operator had
+/// to go read the log to learn the run was OOMKilled.
+///
+/// An OOMKill outranks every other cause. Taking the FIRST failing container
+/// named the wrong one: init containers are listed before the runner, so when
+/// the runner was OOMKilled the candidate — a sidecar torn down with it, exit 1,
+/// "Server shut down" — was reported instead.
+fn failure_cause(lines: &[(String, String)]) -> Option<String> {
+    let causes = || {
+        lines
+            .iter()
+            .filter(|(label, _)| !label.ends_with(" log"))
+            .filter_map(|(label, body)| terminal_cause(label, body))
+    };
+    causes()
+        // The reason field only: a termination `message=` may quote anything.
+        .find(|cause| {
+            cause
+                .split(" message=")
+                .next()
+                .is_some_and(|s| s.contains("reason=OOMKilled"))
+        })
+        .or_else(|| causes().next())
+}
+
+/// What a failed run's failure says about repeating it with its own
+/// parameters. Read from the failure message, the only record of the cause,
+/// and the messages are this crate's own: the tests build them with the
+/// functions that write them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The platform failed the run before the candidate had a fair go. Image
+    /// pulls and container starts can also be the request's own fault (a wrong
+    /// tag, a bad entrypoint); the cause says so, and a re-run shows which.
+    Infra(&'static str),
+    /// The candidate panicked (exit 101) and was restarted. Could be the change
+    /// or the environment; its output is not captured, so the pair decides.
+    Panic,
+    /// Anything else: the candidate's own failure, a request or tape the run
+    /// refused, or a resource limit that the same tape hits again (the
+    /// runner's OOMKills, which recur on the same tape).
+    Other,
+}
+
+pub fn failure_class(message: &str) -> FailureClass {
+    let m = message.trim();
+    if m.starts_with("no Job found for run") {
+        FailureClass::Infra("its Job was never created")
+    } else if m.contains("without a free slot") {
+        FailureClass::Infra("it waited for capacity past the queue deadline")
+    } else if m.contains("cannot start (ImagePullBackOff")
+        || m.contains("cannot start (ErrImagePull")
+    {
+        FailureClass::Infra("an image could not be pulled (a wrong tag fails again)")
+    } else if m.contains("during the run (last exit: StartError") {
+        FailureClass::Infra("a container could not be started (a bad entrypoint fails again)")
+    } else if m.contains("container 'candidate' restarted")
+        && m.contains("(last exit: Error, code 101)")
+    {
+        FailureClass::Panic
+    } else {
+        FailureClass::Other
+    }
+}
+
+/// One run of a re-run decision: its state, and its class when it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerunSide {
+    pub run_id: String,
+    pub failed: bool,
+    /// Not finished yet: neither completed nor failed.
+    pub live: bool,
+    pub class: FailureClass,
+}
+
+/// Which runs a re-run repeats. A re-run baseline brings its candidate with it,
+/// so the candidate is measured against the new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerunPlan {
+    pub baseline: Option<String>,
+    pub candidate: Option<String>,
+    /// The baseline a candidate re-run alone is measured against: its own, or
+    /// the re-run its baseline already has.
+    pub against: Option<String>,
+    /// Why it is a re-run and not a repeat of the same failure, in words.
+    pub cause: &'static str,
+}
+
+/// Decide a re-run of `this`. `partner` is the other run of its pair: the
+/// baseline when `this` is a candidate, the candidate when it is a baseline.
+/// A failed baseline that already has a live or completed re-run is passed as
+/// that re-run, so the candidate is measured against it, not re-run twice.
+///
+/// When infrastructure fails a PR run it usually fails both runs of the pair.
+pub fn rerun_plan(
+    this: &RerunSide,
+    is_baseline: bool,
+    partner: Option<&RerunSide>,
+) -> Result<RerunPlan, String> {
+    if !this.failed {
+        return Err("only a failed run can be re-run".into());
+    }
+    let both_panicked = |other: &RerunSide| other.failed && other.class == FailureClass::Panic;
+    let cause = match this.class {
+        FailureClass::Infra(cause) => cause,
+        FailureClass::Panic if partner.is_some_and(both_panicked) => {
+            "both runs of the pair panicked the same way, so not this change alone"
+        }
+        FailureClass::Panic => {
+            return Err(
+                "the candidate panicked (exit 101) and the other run of its pair did not, \
+                        so the change itself may be the cause"
+                    .into(),
+            )
+        }
+        FailureClass::Other => {
+            return Err(
+                "not an infrastructure failure: the same parameters would fail the same way".into(),
+            )
+        }
+    };
+    // A re-run baseline brings its candidate; one still running would then be
+    // running twice. (A candidate may be measured against a running baseline.)
+    if let Some(other) = partner.filter(|p| is_baseline && p.live) {
+        return Err(format!(
+            "the other run of the pair, {}, has not finished; re-run once it has",
+            other.run_id
+        ));
+    }
+    if let Some(other) = partner.filter(|p| p.failed) {
+        let fixable = matches!(other.class, FailureClass::Infra(_))
+            || (this.class == FailureClass::Panic && both_panicked(other));
+        if !fixable {
+            return Err(format!(
+                "the other run of the pair, {}, failed for a reason a re-run will not fix",
+                other.run_id
+            ));
+        }
+    }
+    let partner_id = |p: &RerunSide| p.run_id.clone();
+    Ok(if is_baseline {
+        RerunPlan {
+            baseline: Some(this.run_id.clone()),
+            candidate: partner.map(partner_id),
+            against: None,
+            cause,
+        }
+    } else {
+        RerunPlan {
+            baseline: partner.filter(|p| p.failed).map(partner_id),
+            candidate: Some(this.run_id.clone()),
+            against: partner.filter(|p| !p.failed).map(partner_id),
+            cause,
+        }
+    })
 }
 
 /// A container-state line that names a FAILURE, reduced to `container: state`.
@@ -497,6 +647,7 @@ mod tests {
         RunSpec {
             label: None,
             github: None,
+            rerun_of: None,
             delta_against: None,
             boundary_policy: None,
             purpose: None,
@@ -642,6 +793,292 @@ mod tests {
             assert!(
                 terminal_cause("pod/x container/candidate", body).is_some(),
                 "must be treated as a cause: {body}"
+            );
+        }
+    }
+
+    fn owned(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+        lines
+            .iter()
+            .map(|(l, b)| ((*l).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    /// The runner's OOMKill is the cause, not the candidate it took down with
+    /// it — the shape of every sampled "job failed — candidate" run.
+    #[test]
+    fn a_runner_oomkill_outranks_the_container_it_took_down() {
+        let lines = owned(&[
+            (
+                "pod/p init/migrations",
+                "terminated reason=Completed exitCode=0 ready=true restarts=0",
+            ),
+            (
+                "pod/p init/candidate",
+                "terminated reason=Error exitCode=1 ready=false restarts=0",
+            ),
+            (
+                "pod/p container/runner",
+                "terminated reason=OOMKilled exitCode=137 ready=false restarts=0",
+            ),
+            (
+                "pod/p init/candidate log",
+                "Error: I/O: Server shut down OOMKilled",
+            ),
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(
+            cause.starts_with("runner:") && cause.contains("OOMKilled"),
+            "{cause}"
+        );
+    }
+
+    #[test]
+    fn an_oomkill_quoted_in_a_termination_message_names_no_container() {
+        let quoting = (
+            "pod/p init/candidate",
+            "terminated reason=Error exitCode=1 message=log: reason=OOMKilled ready=false restarts=0",
+        );
+        let lines = owned(&[
+            (
+                "pod/p init/router-config",
+                "terminated reason=Error exitCode=2 ready=false restarts=0",
+            ),
+            quoting,
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(
+            cause.starts_with("router-config:"),
+            "the first failure: {cause}"
+        );
+        let lines = owned(&[
+            quoting,
+            (
+                "pod/p container/runner",
+                "terminated reason=OOMKilled exitCode=137 ready=false restarts=0",
+            ),
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(cause.starts_with("runner:"), "{cause}");
+    }
+
+    #[test]
+    fn without_an_oomkill_the_first_failing_container_is_still_the_cause() {
+        let lines = owned(&[
+            (
+                "pod/p init/router-config",
+                "terminated reason=Error exitCode=1 ready=false restarts=0",
+            ),
+            (
+                "pod/p init/candidate",
+                "waiting reason=PodInitializing ready=false restarts=0",
+            ),
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(cause.starts_with("router-config:"), "{cause}");
+    }
+
+    #[allow(clippy::unwrap_used)] // tests panic on failure by design
+    mod rerun {
+        use super::super::{
+            failure_class, failure_line, rerun_plan, FailureClass, RerunPlan, RerunSide,
+        };
+        use crate::executor::reconcile::{
+            pod_trouble_reason, reconcile_decisions, BlockedInit, PodTrouble, ReconcileAction,
+            ReconcileRun, Restarted, RunJob,
+        };
+        use crate::executor::scheduler::{schedule, SchedulerAction};
+        use std::time::Duration;
+
+        fn restarted(container: &str, reason: &str, code: i64) -> String {
+            pod_trouble_reason(
+                "deja-replay-x",
+                &PodTrouble::Restarted(Restarted {
+                    container: container.into(),
+                    count: 2,
+                    last_reason: Some(reason.into()),
+                    last_exit_code: Some(code),
+                }),
+            )
+        }
+
+        fn queued(age: u64) -> ReconcileRun {
+            ReconcileRun {
+                run_id: "r1".into(),
+                state: "pending".into(),
+                age: Duration::from_secs(age),
+            }
+        }
+
+        #[test]
+        fn platform_failures_are_infrastructure() {
+            let orphan =
+                match &reconcile_decisions(&[queued(900)], &[], Duration::from_secs(300))[0] {
+                    ReconcileAction::OrphanFail { reason, .. } => reason.clone(),
+                    other => panic!("expected an orphan, got {other:?}"),
+                };
+            let job = RunJob {
+                job_name: "j1".into(),
+                run_id: "r1".into(),
+                verdict: None,
+                suspended: true,
+            };
+            let expired = match &schedule(&[queued(9000)], &[job], 1, Duration::from_secs(60))[0] {
+                SchedulerAction::Expire { reason, .. } => reason.clone(),
+                other => panic!("expected an expiry, got {other:?}"),
+            };
+            let pull = pod_trouble_reason(
+                "deja-replay-x",
+                &PodTrouble::BlockedInit(BlockedInit {
+                    container: "bootstrap-stage".into(),
+                    reason: "ImagePullBackOff".into(),
+                    message: "Back-off pulling image".into(),
+                }),
+            );
+            for message in [
+                orphan,
+                expired,
+                pull,
+                restarted("candidate", "StartError", 128),
+            ] {
+                assert!(
+                    matches!(failure_class(&message), FailureClass::Infra(_)),
+                    "{message}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_candidate_panic_is_its_own_class() {
+            assert_eq!(
+                failure_class(&restarted("candidate", "Error", 101)),
+                FailureClass::Panic
+            );
+            assert_eq!(
+                failure_class(&restarted("candidate", "OOMKilled", 137)),
+                FailureClass::Other
+            );
+        }
+
+        #[test]
+        fn the_candidates_and_the_runs_own_failures_are_not() {
+            for message in [
+                failure_line("job failed", Some("runner: terminated reason=OOMKilled exitCode=137")),
+                // The shape a runner OOMKill was reported in before the fix.
+                failure_line("job failed", Some("candidate: terminated reason=Error exitCode=1")),
+                "Job deja-replay-x reached terminal verdict: failed (see runner logs / pod events)".into(),
+                "the lookup table for this run is 9 bytes across 2 correlation(s), over the 1-byte budget."
+                    .into(),
+                "both recording_group and recording_id are set; name a deployment's day or one recording, not both"
+                    .into(),
+                "killed by someone".into(),
+                String::new(),
+            ] {
+                assert_eq!(failure_class(&message), FailureClass::Other, "{message}");
+            }
+        }
+
+        fn side(id: &str, failed: bool, class: FailureClass) -> RerunSide {
+            RerunSide {
+                run_id: id.into(),
+                failed,
+                live: false,
+                class,
+            }
+        }
+
+        #[test]
+        fn a_pair_whose_other_run_has_not_finished_waits() {
+            let running = RerunSide {
+                live: true,
+                ..side("c", false, FailureClass::Other)
+            };
+            let err = rerun_plan(&side("b", true, INFRA), true, Some(&running)).unwrap_err();
+            assert!(err.contains("has not finished"), "{err}");
+            // A candidate may be measured against a baseline still running.
+            let running_baseline = RerunSide {
+                run_id: "b".into(),
+                ..running
+            };
+            let plan = rerun_plan(&side("c", true, INFRA), false, Some(&running_baseline)).unwrap();
+            assert_eq!((plan.baseline, plan.against.as_deref()), (None, Some("b")));
+        }
+        const INFRA: FailureClass = FailureClass::Infra("its Job was never created");
+
+        #[test]
+        fn a_pair_that_failed_on_both_sides_is_rerun_together() {
+            let cand = side("c", true, INFRA);
+            let base = side("b", true, INFRA);
+            let from_candidate = rerun_plan(&cand, false, Some(&base)).unwrap();
+            let from_baseline = rerun_plan(&base, true, Some(&cand)).unwrap();
+            let both = RerunPlan {
+                baseline: Some("b".into()),
+                candidate: Some("c".into()),
+                against: None,
+                cause: "its Job was never created",
+            };
+            assert_eq!(from_candidate, both);
+            assert_eq!(from_baseline, both);
+        }
+
+        #[test]
+        fn a_candidate_alone_keeps_its_completed_baseline() {
+            let plan = rerun_plan(
+                &side("c", true, INFRA),
+                false,
+                Some(&side("b", false, FailureClass::Other)),
+            )
+            .unwrap();
+            assert_eq!(plan.baseline, None);
+            assert_eq!(plan.candidate.as_deref(), Some("c"));
+            assert_eq!(plan.against.as_deref(), Some("b"));
+        }
+
+        #[test]
+        fn a_rerun_baseline_brings_its_completed_candidate() {
+            let plan = rerun_plan(
+                &side("b", true, INFRA),
+                true,
+                Some(&side("c", false, FailureClass::Other)),
+            )
+            .unwrap();
+            assert_eq!(plan.baseline.as_deref(), Some("b"));
+            assert_eq!(plan.candidate.as_deref(), Some("c"));
+        }
+
+        #[test]
+        fn a_panic_is_rerun_only_when_both_runs_panicked() {
+            let panic = |id: &str| side(id, true, FailureClass::Panic);
+            assert!(rerun_plan(&panic("c"), false, Some(&panic("b"))).is_ok());
+            assert!(rerun_plan(&panic("b"), true, Some(&panic("c"))).is_ok());
+            assert!(rerun_plan(
+                &panic("c"),
+                false,
+                Some(&side("b", false, FailureClass::Other))
+            )
+            .is_err());
+            assert!(rerun_plan(&panic("c"), false, Some(&side("b", true, INFRA))).is_err());
+            assert!(rerun_plan(&panic("c"), false, None).is_err());
+        }
+
+        #[test]
+        fn refusals() {
+            assert!(
+                rerun_plan(&side("c", false, INFRA), false, None).is_err(),
+                "not failed"
+            );
+            assert!(rerun_plan(&side("c", true, FailureClass::Other), false, None).is_err());
+            let err = rerun_plan(
+                &side("c", true, INFRA),
+                false,
+                Some(&side("b", true, FailureClass::Other)),
+            )
+            .unwrap_err();
+            assert!(err.contains('b'), "names the other run: {err}");
+            let solo = rerun_plan(&side("c", true, INFRA), false, None).unwrap();
+            assert_eq!(
+                (solo.baseline, solo.candidate.as_deref()),
+                (None, Some("c"))
             );
         }
     }
