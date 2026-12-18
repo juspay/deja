@@ -30,7 +30,8 @@ export function RerunRun({ run }: { run: RunRow }) {
     onSuccess: (res) => {
       setArmed(false);
       void qc.invalidateQueries({ queryKey: ["runs"] });
-      void qc.invalidateQueries({ queryKey: ["run", run.run_id] });
+      // Every cached report: the other run of the pair may have been re-run too.
+      void qc.invalidateQueries({ queryKey: ["run"] });
       if (res.run_id) navigate(withDebug(`/r/${res.run_id}`, debug));
     },
   });

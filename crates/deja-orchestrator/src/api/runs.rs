@@ -445,8 +445,7 @@ fn capture_diagnostics<T: crate::executor::KubeTransport>(
 /// An OOMKill outranks every other cause. Taking the FIRST failing container
 /// named the wrong one: init containers are listed before the runner, so when
 /// the runner was OOMKilled the candidate — a sidecar torn down with it, exit 1,
-/// "Server shut down" — was reported instead. 14 of 14 sampled "job failed —
-/// candidate" runs on staging were the runner out of memory.
+/// "Server shut down" — was reported instead.
 fn failure_cause(lines: &[(String, String)]) -> Option<String> {
     let causes = || {
         lines
@@ -455,7 +454,13 @@ fn failure_cause(lines: &[(String, String)]) -> Option<String> {
             .filter_map(|(label, body)| terminal_cause(label, body))
     };
     causes()
-        .find(|cause| cause.contains("OOMKilled"))
+        // The reason field only: a termination `message=` may quote anything.
+        .find(|cause| {
+            cause
+                .split(" message=")
+                .next()
+                .is_some_and(|s| s.contains("reason=OOMKilled"))
+        })
         .or_else(|| causes().next())
 }
 
@@ -465,15 +470,16 @@ fn failure_cause(lines: &[(String, String)]) -> Option<String> {
 /// functions that write them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
-    /// The platform failed the run before the candidate had a fair go. Every
-    /// such run on staging (Nov–Dec 2026) had its tape complete the same day.
+    /// The platform failed the run before the candidate had a fair go. Image
+    /// pulls and container starts can also be the request's own fault (a wrong
+    /// tag, a bad entrypoint); the cause says so, and a re-run shows which.
     Infra(&'static str),
     /// The candidate panicked (exit 101) and was restarted. Could be the change
     /// or the environment; its output is not captured, so the pair decides.
     Panic,
     /// Anything else: the candidate's own failure, a request or tape the run
     /// refused, or a resource limit that the same tape hits again (the
-    /// runner's OOMKills: 66 of 75 such tapes never completed on any run).
+    /// runner's OOMKills, which recur on the same tape).
     Other,
 }
 
@@ -486,9 +492,9 @@ pub fn failure_class(message: &str) -> FailureClass {
     } else if m.contains("cannot start (ImagePullBackOff")
         || m.contains("cannot start (ErrImagePull")
     {
-        FailureClass::Infra("an image could not be pulled")
+        FailureClass::Infra("an image could not be pulled (a wrong tag fails again)")
     } else if m.contains("during the run (last exit: StartError") {
-        FailureClass::Infra("a container could not be started")
+        FailureClass::Infra("a container could not be started (a bad entrypoint fails again)")
     } else if m.contains("container 'candidate' restarted")
         && m.contains("(last exit: Error, code 101)")
     {
@@ -514,15 +520,19 @@ pub struct RerunSide {
 pub struct RerunPlan {
     pub baseline: Option<String>,
     pub candidate: Option<String>,
+    /// The baseline a candidate re-run alone is measured against: its own, or
+    /// the re-run its baseline already has.
+    pub against: Option<String>,
     /// Why it is a re-run and not a repeat of the same failure, in words.
     pub cause: &'static str,
 }
 
 /// Decide a re-run of `this`. `partner` is the other run of its pair: the
 /// baseline when `this` is a candidate, the candidate when it is a baseline.
+/// A failed baseline that already has a live or completed re-run is passed as
+/// that re-run, so the candidate is measured against it, not re-run twice.
 ///
-/// When infrastructure fails a PR run it fails the pair: on staging, 194 pairs
-/// failed on both sides, 6 on the candidate alone, none on the baseline alone.
+/// When infrastructure fails a PR run it usually fails both runs of the pair.
 pub fn rerun_plan(
     this: &RerunSide,
     is_baseline: bool,
@@ -551,9 +561,8 @@ pub fn rerun_plan(
         }
     };
     // A re-run baseline brings its candidate; one still running would then be
-    // running twice. And a candidate measured against a baseline that has not
-    // finished has nothing to be decided against yet.
-    if let Some(other) = partner.filter(|p| p.live) {
+    // running twice. (A candidate may be measured against a running baseline.)
+    if let Some(other) = partner.filter(|p| is_baseline && p.live) {
         return Err(format!(
             "the other run of the pair, {}, has not finished; re-run once it has",
             other.run_id
@@ -574,12 +583,14 @@ pub fn rerun_plan(
         RerunPlan {
             baseline: Some(this.run_id.clone()),
             candidate: partner.map(partner_id),
+            against: None,
             cause,
         }
     } else {
         RerunPlan {
             baseline: partner.filter(|p| p.failed).map(partner_id),
             candidate: Some(this.run_id.clone()),
+            against: partner.filter(|p| !p.failed).map(partner_id),
             cause,
         }
     })
@@ -823,6 +834,35 @@ mod tests {
     }
 
     #[test]
+    fn an_oomkill_quoted_in_a_termination_message_names_no_container() {
+        let quoting = (
+            "pod/p init/candidate",
+            "terminated reason=Error exitCode=1 message=log: reason=OOMKilled ready=false restarts=0",
+        );
+        let lines = owned(&[
+            (
+                "pod/p init/router-config",
+                "terminated reason=Error exitCode=2 ready=false restarts=0",
+            ),
+            quoting,
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(
+            cause.starts_with("router-config:"),
+            "the first failure: {cause}"
+        );
+        let lines = owned(&[
+            quoting,
+            (
+                "pod/p container/runner",
+                "terminated reason=OOMKilled exitCode=137 ready=false restarts=0",
+            ),
+        ]);
+        let cause = super::failure_cause(&lines).expect("a cause");
+        assert!(cause.starts_with("runner:"), "{cause}");
+    }
+
+    #[test]
     fn without_an_oomkill_the_first_failing_container_is_still_the_cause() {
         let lines = owned(&[
             (
@@ -955,15 +995,13 @@ mod tests {
             };
             let err = rerun_plan(&side("b", true, INFRA), true, Some(&running)).unwrap_err();
             assert!(err.contains("has not finished"), "{err}");
-            assert!(rerun_plan(
-                &side("c", true, INFRA),
-                false,
-                Some(&RerunSide {
-                    run_id: "b".into(),
-                    ..running
-                })
-            )
-            .is_err());
+            // A candidate may be measured against a baseline still running.
+            let running_baseline = RerunSide {
+                run_id: "b".into(),
+                ..running
+            };
+            let plan = rerun_plan(&side("c", true, INFRA), false, Some(&running_baseline)).unwrap();
+            assert_eq!((plan.baseline, plan.against.as_deref()), (None, Some("b")));
         }
         const INFRA: FailureClass = FailureClass::Infra("its Job was never created");
 
@@ -976,6 +1014,7 @@ mod tests {
             let both = RerunPlan {
                 baseline: Some("b".into()),
                 candidate: Some("c".into()),
+                against: None,
                 cause: "its Job was never created",
             };
             assert_eq!(from_candidate, both);
@@ -992,6 +1031,7 @@ mod tests {
             .unwrap();
             assert_eq!(plan.baseline, None);
             assert_eq!(plan.candidate.as_deref(), Some("c"));
+            assert_eq!(plan.against.as_deref(), Some("b"));
         }
 
         #[test]

@@ -728,12 +728,12 @@ impl RunParams {
     ///
     /// Everything as recorded, with one exception: a GROUP run's row also
     /// names the recording the group resolved to, and a request naming both
-    /// is refused at the first stage. On staging that was 3,737 of 4,000 rows,
-    /// and a run posted back verbatim failed exactly that way. The group is
-    /// what was asked for, so the group is kept.
+    /// is refused at the first stage, so a group run posted back verbatim
+    /// fails. The group is what was asked for, so the group is kept.
     ///
     /// The pinned `boundary_policy` is kept as well: it is the server's own
-    /// record of what the run was admitted under, not a caller's choice.
+    /// record of what the run was admitted under, not a caller's choice. The
+    /// endpoint refuses the re-run once those rules are no longer the active ones.
     pub fn rerun_spec(&self, of: &str) -> RunSpec {
         RunSpec {
             mode: self.mode,

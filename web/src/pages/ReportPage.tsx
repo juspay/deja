@@ -705,8 +705,13 @@ export default function ReportPage() {
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: () => api.run(runId),
-    refetchInterval: (q) =>
-      q.state.data && ["completed", "failed"].includes(q.state.data.state) ? false : 2000,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      if (!d || !["completed", "failed"].includes(d.state)) return 2000;
+      // A finished run still follows its re-run until that finishes too.
+      const rerun = d.rerun?.reruns[0];
+      return rerun && !["completed", "failed"].includes(rerun.state) ? 5000 : false;
+    },
   });
   const isReplay = run.data?.mode === "replay";
   const result = run.data ? resultOf(run.data) : null;

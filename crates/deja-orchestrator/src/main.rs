@@ -1073,52 +1073,10 @@ async fn v1_create_run(
             "rerun_of is set by POST /runs/{id}/rerun, not the caller",
         );
     }
-    if spec.mode == deja_orchestrator::RunMode::Replay && st.noise_store_configured {
-        let active = if let Some(store) = &st.store {
-            match store.boundary_policy_active(spec.system()).await {
-                Ok(active) => active,
-                Err(e) => {
-                    eprintln!(
-                        "deja-orchestrator: read noise rules for {} failed: {e}; \
-                         replaying without maintainer allowances",
-                        spec.system()
-                    );
-                    None
-                }
-            }
-        } else {
-            eprintln!(
-                "deja-orchestrator: noise rule store unavailable for {}; \
-                 replaying without maintainer allowances",
-                spec.system()
-            );
-            None
-        };
-        if let Some(row) = active {
-            let document: deja_orchestrator::policy::BoundaryPolicyDocument =
-                match serde_json::from_value(row.document) {
-                    Ok(document) => document,
-                    Err(e) => return error_resp(503, &format!("invalid active noise rules: {e}")),
-                };
-            let digest = match document.canonical_digest() {
-                Ok(digest) => digest,
-                Err(why) => return error_resp(503, &format!("invalid active noise rules: {why}")),
-            };
-            if digest != row.digest {
-                return error_resp(503, "active noise rule digest does not match its document");
-            }
-            // No approved rules must not invent a policy digest. Untouched
-            // systems can keep their prior baseline identity; the generic
-            // encoded-JSON comparison remains a separate scorer change.
-            if !document.rules.is_empty() {
-                spec.boundary_policy = Some(deja_orchestrator::policy::BoundaryPolicySnapshot {
-                    revision_id: Some(row.id),
-                    digest,
-                    rules: document.rules,
-                });
-            }
-        }
-    }
+    spec.boundary_policy = match active_boundary_policy(&st, &spec).await {
+        Ok(policy) => policy,
+        Err(resp) => return resp,
+    };
     match admit_run(&st, spec, expectation, &actor).await {
         Ok(run) => json_ok(
             serde_json::to_value(&runs::CreateRunResponse {
@@ -1129,6 +1087,70 @@ async fn v1_create_run(
         ),
         Err(resp) => resp,
     }
+}
+
+/// The maintainer's active noise rules for a replay of `spec`'s system, as the
+/// snapshot a run is admitted under; `None` when there are none to apply.
+async fn active_boundary_policy(
+    st: &AppState,
+    spec: &deja_orchestrator::RunSpec,
+) -> Result<Option<deja_orchestrator::policy::BoundaryPolicySnapshot>, Response> {
+    if spec.mode != deja_orchestrator::RunMode::Replay || !st.noise_store_configured {
+        return Ok(None);
+    }
+    let active = if let Some(store) = &st.store {
+        match store.boundary_policy_active(spec.system()).await {
+            Ok(active) => active,
+            Err(e) => {
+                eprintln!(
+                    "deja-orchestrator: read noise rules for {} failed: {e}; \
+                         replaying without maintainer allowances",
+                    spec.system()
+                );
+                None
+            }
+        }
+    } else {
+        eprintln!(
+            "deja-orchestrator: noise rule store unavailable for {}; \
+                 replaying without maintainer allowances",
+            spec.system()
+        );
+        None
+    };
+    if let Some(row) = active {
+        let document: deja_orchestrator::policy::BoundaryPolicyDocument =
+            match serde_json::from_value(row.document) {
+                Ok(document) => document,
+                Err(e) => return Err(error_resp(503, &format!("invalid active noise rules: {e}"))),
+            };
+        let digest = match document.canonical_digest() {
+            Ok(digest) => digest,
+            Err(why) => {
+                return Err(error_resp(
+                    503,
+                    &format!("invalid active noise rules: {why}"),
+                ))
+            }
+        };
+        if digest != row.digest {
+            return Err(error_resp(
+                503,
+                "active noise rule digest does not match its document",
+            ));
+        }
+        // No approved rules must not invent a policy digest. Untouched
+        // systems can keep their prior baseline identity; the generic
+        // encoded-JSON comparison remains a separate scorer change.
+        if !document.rules.is_empty() {
+            return Ok(Some(deja_orchestrator::policy::BoundaryPolicySnapshot {
+                revision_id: Some(row.id),
+                digest,
+                rules: document.rules,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Admit a run whose request is settled — the boundary policy chosen, the
@@ -2543,9 +2565,21 @@ async fn rerun_view(
         }
         candidates.pop()
     } else {
-        match &params.delta_against {
+        let baseline = match &params.delta_against {
             Some(baseline) => store.run_outcome(baseline).await.map_err(|e| err(&e))?,
             None => None,
+        };
+        // A failed baseline already re-run (with another of its candidates, or
+        // this run's earlier re-run): measure against that, never re-run it twice.
+        match baseline {
+            Some(b) if b.state == "failed" => store
+                .runs_naming("rerun_of", &b.run_id, RERUN_LOOKUP)
+                .await
+                .map_err(|e| err(&e))?
+                .into_iter()
+                .find(|r| r.state != "failed")
+                .or(Some(b)),
+            other => other,
         }
     };
     let plan = runs::rerun_plan(
@@ -2602,6 +2636,8 @@ async fn v1_rerun_run(
         Ok(store) => store,
         Err(resp) => return resp,
     };
+    // One re-run decision at a time, in this process: the guard assumes a
+    // single orchestrator replica (two overlapping in a rollout could both admit).
     let _one_at_a_time = st.reruns.lock().await;
     let (row, params) = match stored_request(&store, &run_id).await {
         Ok(found) => found,
@@ -2626,15 +2662,42 @@ async fn v1_rerun_run(
             }
         }
     };
-    // Every request is read and checked before any run starts, so a pair is
-    // never left half re-run by a request that would be refused.
+    // Every request is read and checked as `POST /runs` checks it before any
+    // run starts, so no request that would be refused leaves a pair half re-run.
+    // (A store or executor failure after the baseline started still can; logged.)
     let mut requests = Vec::new();
     for old in plan.baseline.iter().chain(plan.candidate.iter()) {
         let params = match request(old).await {
             Ok(params) => params,
             Err(resp) => return resp,
         };
-        let spec = params.rerun_spec(old);
+        let mut spec = params.rerun_spec(old);
+        if let Err(e) = deja_orchestrator::scope::check_requested_correlations(
+            spec.correlation_filter.as_deref(),
+        ) {
+            return error_resp(409, &format!("run {old}: {e}"));
+        }
+        if let Some(Err(e)) = spec.delta_against.as_deref().map(str::parse::<RunId>) {
+            return error_resp(409, &format!("run {old}: delta_against: {e}"));
+        }
+        // The pinned rules are repeated only while they are still the active
+        // ones: a re-run never brings back an allowance a maintainer withdrew.
+        let active = match active_boundary_policy(&st, &spec).await {
+            Ok(active) => active,
+            Err(resp) => return resp,
+        };
+        if active.as_ref().map(|p| &p.digest) != spec.boundary_policy.as_ref().map(|p| &p.digest) {
+            return error_resp(
+                409,
+                &format!(
+                    "run {old} was admitted under noise rules that are no longer active; \
+                     replay the pull request instead"
+                ),
+            );
+        }
+        if let Some(against) = &plan.against {
+            spec.delta_against = Some(against.clone());
+        }
         if let Err(e) = admit_github(&mut spec.clone()) {
             return error_resp(
                 409,
@@ -7968,54 +8031,74 @@ mod tests {
         );
         let image = serde_json::json!({"kind":"prebuilt_image","image":"local/x:1"});
         let orphan = serde_json::json!({"message":"no Job found for run (state 'pending') after grace period"});
-        for (id, extra) in [
-            (
-                &base,
-                serde_json::json!({"purpose":"baseline","label":"main"}),
-            ),
-            (
-                &cand,
-                serde_json::json!({
-                    "delta_against": base,
-                    "github": {"repo":"o/r","pr_number":7,"head_sha":"abcdef1234","change_id":"c1"}
-                }),
-            ),
-        ] {
-            let mut params = serde_json::json!({
-                "mode":"replay", "candidate_spec":image,
-                // As a stored group run reads once its recording resolved.
-                "recording_group":"abc1234-1217", "recording_id":"abc1234-1217",
-                "correlation_filter":["c-1","c-2"]
-            });
-            params
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            store
-                .insert_run(id, "replay", None, &image, &params, Some("pass"), "jenkins")
-                .await
-                .unwrap();
-            store
-                .update_run_state(id, "failed", Some(&orphan))
-                .await
-                .unwrap();
-        }
+        // A failed request as the store keeps it, with `extra` laid over.
+        let seed = |id: String, extra: serde_json::Value| {
+            let (store, image, orphan) = (store.clone(), image.clone(), orphan.clone());
+            async move {
+                let mut params = serde_json::json!({
+                    "mode":"replay", "candidate_spec":image,
+                    // As a stored group run reads once its recording resolved.
+                    "recording_group":"abc1234-1217", "recording_id":"abc1234-1217",
+                    "correlation_filter":["c-1","c-2"]
+                });
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                store
+                    .insert_run(
+                        &id,
+                        "replay",
+                        None,
+                        &image,
+                        &params,
+                        Some("pass"),
+                        "jenkins",
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .update_run_state(&id, "failed", Some(&orphan))
+                    .await
+                    .unwrap();
+            }
+        };
+        let post = |id: String| {
+            let st = st.clone();
+            async move {
+                let response = app_router(st)
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/api/v1/runs/{id}/rerun"))
+                            .header("x-deja-actor", "asha")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (status, body)
+            }
+        };
+        seed(
+            base.clone(),
+            serde_json::json!({"purpose":"baseline","label":"main"}),
+        )
+        .await;
+        seed(
+            cand.clone(),
+            serde_json::json!({
+                "delta_against": base,
+                "github": {"repo":"o/r","pr_number":7,"head_sha":"abcdef1234","change_id":"c1"}
+            }),
+        )
+        .await;
 
-        let response = app_router(st.clone())
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/v1/runs/{cand}/rerun"))
-                    .header("x-deja-actor", "asha")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
-            .await
-            .unwrap();
+        let (status, body) = post(cand.clone()).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let runs = body["runs"].as_array().unwrap();
@@ -8050,6 +8133,60 @@ mod tests {
         assert_eq!(c["candidate_spec"], image);
         let row = store.get_run(new_cand).await.unwrap().unwrap();
         assert_eq!(row.created_by, "asha");
+
+        // The fake cluster fails the admitted runs a moment later, and a failed
+        // run stays failed; stand in live re-runs of the pair, as a cluster runs them.
+        let live = |of: &str, extra: serde_json::Value| {
+            let (store, image) = (store.clone(), image.clone());
+            let (id, mut params) = (deja_orchestrator::new_id("live"), extra);
+            params["rerun_of"] = of.into();
+            async move {
+                store
+                    .insert_run(&id, "replay", None, &image, &params, None, "asha")
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        let live_base = live(&base, serde_json::json!({"purpose":"baseline"})).await;
+        let live_cand = live(&cand, serde_json::json!({"delta_against": live_base})).await;
+
+        // A second press while the re-run is live starts nothing.
+        let (status, body) = post(cand.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            String::from_utf8_lossy(&body).contains(&live_cand),
+            "names it"
+        );
+
+        // Another candidate of the same failed baseline is measured against
+        // the baseline's live re-run; the baseline is not re-run a second time.
+        let cand2 = deja_orchestrator::new_id("cand");
+        seed(cand2.clone(), serde_json::json!({"delta_against": base})).await;
+        let (status, body) = post(cand2.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["runs"].as_array().unwrap().len(), 1, "{body}");
+        let c2 = params_of(body["run_id"].as_str().unwrap()).await;
+        assert_eq!(c2["delta_against"], live_base.as_str());
+
+        // A run admitted under noise rules that are no longer active, or with a
+        // scope `POST /runs` refuses, is not repeated.
+        let withdrawn = deja_orchestrator::new_id("cand");
+        seed(
+            withdrawn.clone(),
+            serde_json::json!({"boundary_policy":{"revision_id":1,"digest":"withdrawn","rules":[]}}),
+        )
+        .await;
+        let (status, body) = post(withdrawn).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&body).contains("no longer active"));
+        let wide = deja_orchestrator::new_id("cand");
+        let ids: Vec<String> = (0..=deja_orchestrator::scope::MAX_CORRELATIONS_PER_RUN)
+            .map(|i| format!("c-{i}"))
+            .collect();
+        seed(wide.clone(), serde_json::json!({"correlation_filter": ids})).await;
+        assert_eq!(post(wide).await.0, StatusCode::CONFLICT);
     }
 
     #[tokio::test]
