@@ -160,3 +160,20 @@ describe("an array that only changed order", () => {
     expect(leaves[0].path).toBe("pm[1]");
   });
 });
+
+describe("documents carried inside other values", () => {
+  const b64 = (v: unknown) => btoa(JSON.stringify(v));
+  test("compares base64 that carries JSON as that JSON, down to the field that changed", () => {
+    const a = { request: { data: b64({ headers: [["x-version", "1"]], body: { content: { object: { amount: 10 } } } }) } };
+    const b = { request: { data: b64({ headers: [["x-version", "1"]], body: { content: { object: { amount: 10, payment_token: "tok" } } } }) } };
+    expect(diffArgs(a, b).map((d) => d.path)).toEqual(["request.data(base64 json).body.content.object.payment_token"]);
+  });
+  test("leaves an ordinary token a string", () => {
+    expect(diffArgs({ t: "abcdefghijklmnopqrstuv" }, { t: "abcdefghijklmnopqrstuw" }).map((d) => d.path)).toEqual(["t"]);
+  });
+  test("reads a body from its parsed form, not byte by byte", () => {
+    const a = { request_body: { json: { a: 1 }, raw_bytes: [1, 2, 3], bytes_len: 3 } };
+    const b = { request_body: { json: { a: 2 }, raw_bytes: [1, 2, 4, 5], bytes_len: 4 } };
+    expect(diffArgs(a, b).map((d) => d.path).sort()).toEqual(["request_body.bytes_len", "request_body.json.a"]);
+  });
+});

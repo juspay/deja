@@ -84,6 +84,20 @@ function parsedDocument(v: unknown): unknown | undefined {
   }
 }
 
+/* A string that carries a JSON document as base64 — an encryption request's
+   `data`, say. Decoded only when the whole string is base64 and the result is
+   an object or array, so ordinary tokens and ids stay strings. */
+function base64Document(v: unknown): unknown | undefined {
+  if (typeof v !== "string" || v.length < 16 || !/^[A-Za-z0-9+/_-]+=*$/.test(v)) return undefined;
+  try {
+    const bin = atob(v.replace(/-/g, "+").replace(/_/g, "/"));
+    const text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+    return parsedDocument(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /* Whether two equal-length arrays hold the same elements in a different order.
    Compared by MULTIPLICITY rather than as sets, so a list that swapped one
    element for a duplicate of another is a change, not a reorder. Only reached
@@ -99,7 +113,11 @@ function isReorder(a: unknown[], b: unknown[]): boolean {
 function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   if (JSON.stringify(rec) === JSON.stringify(cand)) return;
   if (isObj(rec) && isObj(cand)) {
+    // A body captured both parsed and as bytes: the parsed form says what
+    // changed; the bytes would repeat it as thousands of one-byte leaves.
+    const parsedOnBoth = rec.json !== undefined && cand.json !== undefined;
     for (const k of new Set([...Object.keys(rec), ...Object.keys(cand)])) {
+      if (parsedOnBoth && k === "raw_bytes") continue;
       walk(rec[k], cand[k], path ? `${path}.${k}` : k, out);
     }
     return;
@@ -131,6 +149,12 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   const candDoc = parsedDocument(cand);
   if (recDoc !== undefined && candDoc !== undefined) {
     walk(recDoc, candDoc, path ? `${path}(json)` : "(json)", out);
+    return;
+  }
+  const recB64 = base64Document(rec);
+  const candB64 = base64Document(cand);
+  if (recB64 !== undefined && candB64 !== undefined) {
+    walk(recB64, candB64, path ? `${path}(base64 json)` : "(base64 json)", out);
     return;
   }
   // a changed leaf (or array, or shape change)

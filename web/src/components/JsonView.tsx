@@ -21,16 +21,25 @@ export function JsonView({ value, clamp = true }: { value: unknown; clamp?: bool
 }
 
 /* Side-by-side recorded → candidate value cell used by the HTTP body diff. */
-export function ValuePair({ baseline, candidate }: { baseline: unknown; candidate: unknown }) {
+export function ValuePair({
+  baseline,
+  candidate,
+  labels = ["recorded", "replayed"],
+}: {
+  baseline: unknown;
+  candidate: unknown;
+  /** The two sides' names; a pull request's story compares main with the PR. */
+  labels?: [string, string];
+}) {
   return (
     <div className="valuepair">
       <div className="side recorded">
-        <span className="sidelbl">recorded</span>
+        <span className="sidelbl">{labels[0]}</span>
         <JsonView value={baseline} />
       </div>
       <div className="arrow">→</div>
       <div className="side candidate">
-        <span className="sidelbl">replayed</span>
+        <span className="sidelbl">{labels[1]}</span>
         <JsonView value={candidate} />
       </div>
     </div>

@@ -9,7 +9,7 @@ import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
 import UnifiedView, { revealExecution } from "../components/UnifiedView";
-import { BaselineNote, DeltaPanel, impactByRequest } from "../components/DeltaSummary";
+import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
 import { Side, transportFailure } from "../lib/spine";
@@ -767,10 +767,7 @@ export default function ReportPage() {
     queryFn: () => api.delta(runId, against),
     enabled: !!against,
   });
-  const impact = React.useMemo(
-    () => (delta.data && !("unavailable" in delta.data) ? impactByRequest(delta.data) : undefined),
-    [delta.data],
-  );
+  const prDelta = delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
 
   const evidence = React.useMemo(
     () =>
@@ -889,7 +886,8 @@ export default function ReportPage() {
               <UnifiedView
                 runId={runId}
                 scorecard={r.scorecard}
-                impact={impact}
+                delta={prDelta}
+                against={against || undefined}
                 systemName={
                   typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
                 }

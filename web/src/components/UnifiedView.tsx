@@ -1,8 +1,9 @@
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { api, CallRecord, GraphNode, Scorecard, SpanShapeOutcome } from "../lib/api";
-import type { RequestImpact } from "./DeltaSummary";
+import { api, CallRecord, Delta, DeltaRow, GraphNode, Scorecard, SpanShapeOutcome } from "../lib/api";
+import { changeLabel, flattenPrPath, overlayOf, PR_LABEL, PrAt, sideText, verdictText } from "../lib/prOverlay";
+import { callAtAddress } from "../lib/acknowledge";
 import {
   ancestorKeys,
   buildSpine,
@@ -78,7 +79,7 @@ function numericArrayLength(v: unknown): number | null {
   return Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "number") ? v.length : null;
 }
 
-function LeafRow({ d }: { d: LeafDiff }) {
+function LeafRow({ d, labels }: { d: LeafDiff; labels?: [string, string] }) {
   const a = numericArrayLength(d.recorded);
   const b = numericArrayLength(d.candidate);
   return (
@@ -96,7 +97,7 @@ function LeafRow({ d }: { d: LeafDiff }) {
           <span className="ctx">{d.highlight.after}</span>
         </div>
       ) : (
-        <ValuePair baseline={d.recorded} candidate={d.candidate} />
+        <ValuePair baseline={d.recorded} candidate={d.candidate} labels={labels} />
       )}
     </div>
   );
@@ -706,6 +707,142 @@ function SpanFields({
   );
 }
 
+/** A request path as a route: id-like segments (digits in a long token) read
+ *  as `{id}`, so tabs name what kind of request it is. The full path stays in
+ *  the tab's title. */
+export function routeOf(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  return path.split("/").map((seg) => (seg.length >= 10 && /\d/.test(seg) ? "{id}" : seg)).join("/");
+}
+
+/** The request's own route as its root span names it (`otel.name`, e.g.
+ *  "GET /payments/{payment_id}"), when the graph carries one. */
+function routeName(c: CaseModel, g: GraphIndex): string | undefined {
+  for (const id of c.root.recNodes) {
+    const v = g.rec.get(id)?.fields?.["otel.name"];
+    if (typeof v === "string" && v.includes("/")) return v;
+  }
+  for (const id of c.root.repNodes) {
+    const v = g.rep.get(id)?.fields?.["otel.name"];
+    if (typeof v === "string" && v.includes("/")) return v;
+  }
+  return undefined;
+}
+
+/** Main's and this PR's arguments for one call, first difference first. */
+function ArgCompare({ main, pr, note }: { main: unknown; pr: unknown; note: string | null }) {
+  const leaves = React.useMemo(() => diffArgs(main, pr), [main, pr]);
+  return (
+    <div className="prargs">
+      {note && <p className="hint">{note}</p>}
+      {leaves.length === 0 ? (
+        <p className="hint">The arguments read the same here; the difference is in how the scorer compares them.</p>
+      ) : (
+        <>
+          <p className="prfirst">
+            First difference at <code>{leaves[0].path || "(value)"}</code>
+            {leaves.length > 1 && <span className="hint"> · {leaves.length} differing fields</span>}
+          </p>
+          {leaves.slice(0, 12).some((d) => d.highlight) && (
+            <p className="hint">In text values, struck is main and highlighted is this PR.</p>
+          )}
+          <div className="argdiff">
+            {leaves.slice(0, 12).map((d, i) => <LeafRow key={i} d={d} labels={["main", "this PR"]} />)}
+          </div>
+          {leaves.length > 12 && <p className="hint">and {leaves.length - 12} more.</p>}
+        </>
+      )}
+      <details className="evraw">
+        <summary>full arguments, main and this PR</summary>
+        <ValuePair baseline={main} candidate={pr} labels={["main", "this PR"]} />
+      </details>
+    </div>
+  );
+}
+
+/** What this pull request did at a row, in the order a reviewer asks it:
+ *  recording, main, this PR; whose difference it is; then the arguments. */
+function PrStory({
+  at,
+  prCalls,
+  mainCalls,
+  mainLoading,
+  mainError,
+  onWantMain,
+}: {
+  at: PrAt;
+  prCalls: CallRecord[];
+  mainCalls?: CallRecord[];
+  mainLoading: boolean;
+  mainError: string | null;
+  onWantMain?: () => void;
+}) {
+  const order = { pr: 0, fixed: 1, shared: 2 } as const;
+  const rows = [...at.rows].sort((a, b) => order[rowMark(a)] - order[rowMark(b)]);
+  const shown = rows.slice(0, 4);
+  return (
+    <section className={`prstory p-${at.mark}`}>
+      {shown.map((r, i) => {
+        const isCall = r.address.kind === "call";
+        const what = r.address.kind === "call"
+          ? <><b>{r.address.boundary}</b> · {r.address.operation}</>
+          : r.address.kind === "status" ? <>response status</> : <>response field <code>{r.address.json_path}</code></>;
+        const prCall = isCall ? callAtAddress(r.address, prCalls) : null;
+        let args: React.ReactNode = null;
+        if (isCall && prCall) {
+          if (r.m === "tape") {
+            args = <ArgCompare main={prCall.recorded?.args} pr={prCall.observed?.args} note="Main made this call as recorded, so main's arguments are the recorded ones." />;
+          } else if (r.m === "absent") {
+            args = <div className="prargs"><p className="hint">Main does not make this call. This PR's arguments:</p><JsonView value={prCall.observed?.args} /></div>;
+          } else if (mainCalls) {
+            const mainCall = callAtAddress(r.address, mainCalls);
+            args = mainCall
+              ? <ArgCompare main={mainCall.observed?.args} pr={prCall.observed?.args} note={null} />
+              : <p className="hint">Main's call at this address could not be resolved exactly, so its arguments are not shown.</p>;
+          } else if (mainError) {
+            args = <p className="err">Main's calls could not be read: {mainError}</p>;
+          } else if (onWantMain) {
+            args = (
+              <p className="hint">
+                Main also differed from the recording here.{" "}
+                <button type="button" className="linkish" onClick={onWantMain} disabled={mainLoading}>
+                  {mainLoading ? "reading main's calls…" : "compare with main's arguments"}
+                </button>
+              </p>
+            );
+          }
+        } else if (isCall) {
+          args = <p className="hint">This call could not be resolved to one exact ledger row, so its arguments are not shown.</p>;
+        }
+        return (
+          <div className="prstep" key={i}>
+            <div className="prhead">
+              <span className={`prchip p-${rowMark(r)}`}>{rowMark(r) === "pr" ? changeLabel(r) : PR_LABEL[rowMark(r)]}</span>
+              <span className="prwhat">{what}</span>
+              {r.blocking && <span className="chip fail">blocking</span>}
+            </div>
+            <dl className="prsides">
+              <div><dt>recording</dt><dd>as captured</dd></div>
+              <div><dt>main</dt><dd>{sideText(r.m, isCall)}</dd></div>
+              <div><dt>this PR</dt><dd className={rowMark(r) === "pr" ? "hot" : undefined}>{sideText(r.y, isCall)}</dd></div>
+            </dl>
+            <p className="prverdict">{verdictText(r)}</p>
+            {args}
+          </div>
+        );
+      })}
+      {rows.length > shown.length && <p className="hint">and {rows.length - shown.length} more at this span.</p>}
+    </section>
+  );
+}
+
+function rowMark(r: DeltaRow): "pr" | "fixed" | "shared" {
+  const b = r.bucket;
+  if (b.startsWith("introduced") || b.startsWith("changed")) return "pr";
+  if (b.startsWith("resolved")) return "fixed";
+  return "shared";
+}
+
 function SpanDetail({
   node,
   selected,
@@ -713,6 +850,7 @@ function SpanDetail({
   boundaryNotes,
   graphIndex,
   scorecard,
+  story,
 }: {
   node: SpineNode;
   selected: { nodeId: number | null; side: Side };
@@ -720,6 +858,8 @@ function SpanDetail({
   boundaryNotes: Record<string, string | null>;
   graphIndex: GraphIndex;
   scorecard?: Scorecard | null;
+  /** On a pull request run, what the PR did here — read before the evidence. */
+  story?: React.ReactNode;
 }) {
   // A row is a SITE. When it holds several instances the panel enumerates them
   // and each one is separately addressable, because `(correlation, span_path)`
@@ -770,7 +910,9 @@ function SpanDetail({
         </div>
       )}
 
+      {story}
       <div className="uvdbody">
+        {story && <h4 className="uvdsub">Against the recording</h4>}
         <SpanFields node={node} graphIndex={graphIndex} selected={selected} />
         {empty && <NoEvidence n={node} />}
         {node.http.map((d, i) => (
@@ -812,6 +954,8 @@ function Row({
   selected,
   collapsed,
   showHidden,
+  pr,
+  quietRecording,
   onSelect,
   onToggle,
 }: {
@@ -819,13 +963,17 @@ function Row({
   selected: boolean;
   collapsed: boolean;
   showHidden: boolean;
+  /** What this pull request did here, on a PR run. */
+  pr?: PrAt;
+  /** On a PR run, the recording's own marks stay out of the way. */
+  quietRecording?: boolean;
   onSelect: (n: SpineNode) => void;
   onToggle: (key: string) => void;
 }) {
   const hid = n.hiddenRec.reduce((a, g) => a + g.count, 0) + n.hiddenRep.reduce((a, g) => a + g.count, 0);
   return (
     <div
-      className={`uvrow${selected ? " sel" : ""}${n.mark ? ` m-${n.mark}` : ""}`}
+      className={`uvrow${selected ? " sel" : ""}${quietRecording ? (pr ? ` pr-${pr.mark}` : "") : n.mark ? ` m-${n.mark}` : ""}`}
       role="button"
       tabIndex={0}
       onClick={() => onSelect(n)}
@@ -847,8 +995,13 @@ function Row({
         {n.children.length ? (collapsed ? "▸" : "▾") : ""}
       </span>
       <span className="uvname">{n.name}</span>
-      {n.mark && <span className={`mchip m-${n.mark}`}>{MARK_LABEL[n.mark]}</span>}
-      <RowChange n={n} />
+      {pr && (
+        <span className={`prchip p-${pr.mark}`} title={pr.rows.map((r) => verdictText(r)).filter((v, i, a) => a.indexOf(v) === i).join(" ")}>
+          {pr.mark === "pr" ? changeLabel(pr.rows.find((r) => r.bucket.startsWith("introduced") || r.bucket.startsWith("changed")) ?? pr.rows[0]) : PR_LABEL[pr.mark]}
+        </span>
+      )}
+      {!quietRecording && n.mark && <span className={`mchip m-${n.mark}`}>{MARK_LABEL[n.mark]}</span>}
+      {!quietRecording && <RowChange n={n} />}
       {n.calls.length > 1 && <span className="uvn">×{n.calls.length}</span>}
       {n.presence === "record-only" && <span className="presdot p-rec" title={PRESENCE_LABEL["record-only"]} />}
       {n.presence === "replay-only" && <span className="presdot p-rep" title={PRESENCE_LABEL["replay-only"]} />}
@@ -881,13 +1034,16 @@ export default function UnifiedView({
   runId,
   scorecard,
   systemName,
-  impact,
+  delta,
+  against,
 }: {
   runId: string;
   scorecard: Scorecard | null;
-  /** On a pull request run: which requests hold its own changes ("pr") or
-   *  differ only as main's run does ("shared"). Absent on other runs. */
-  impact?: Map<string, RequestImpact>;
+  /** On a pull request run: its published delta against main, laid over the
+   *  tree so the rows say what this PR changed. Absent on other runs. */
+  delta?: Delta;
+  /** Main's run, for the arguments of a call main itself made differently. */
+  against?: string;
   /** The system the run drove (`params.system_under_test`); null means the
    *  deployment's default system. Decides the lattice toggle's DEFAULT — a
    *  system that declares an instrumentation contract wants its lattice
@@ -898,7 +1054,20 @@ export default function UnifiedView({
   const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
   const [onlyMarked, setOnlyMarked] = React.useState(false);
   const [showHidden, setShowHidden] = React.useState(false);
-  const [prOnly, setPrOnly] = React.useState(false);
+  const [prOnlyPref, setPrOnly] = React.useState<boolean | null>(null);
+  // On a pull request run the tree opens on the paths to the PR's changes,
+  // and the recording-only marks stay out of the way until asked for.
+  const [prPath, setPrPath] = React.useState(true);
+  const [showRecording, setShowRecording] = React.useState(false);
+  // Main's call ledger is large; it is read only when a call main itself made
+  // differently is opened.
+  const [wantMain, setWantMain] = React.useState(false);
+  const mainCalls = useQuery({
+    queryKey: ["calls", against],
+    queryFn: () => api.calls(against!),
+    enabled: !!against && wantMain,
+  });
+  const treeRef = React.useRef<HTMLDivElement>(null);
 
   // The lattice default comes from the DECLARATION, never from a hard-coded
   // system name (see lib/systems.ts for why the browser must not know names).
@@ -946,6 +1115,21 @@ export default function UnifiedView({
     [evidence, graph.data, spanShapes, showLattice, scorecard],
   );
 
+  const overlay = React.useMemo(() => (delta ? overlayOf(delta, model.cases) : null), [delta, model]);
+  const prCases = React.useMemo(
+    () => new Set([...(overlay?.perCase ?? new Map<string, { pr: number }>()).entries()].filter(([, c]) => c.pr > 0).map(([k]) => k)),
+    [overlay],
+  );
+  // Opens on the requests the PR changed, like the tree opens on their paths.
+  const prOnly = prOnlyPref ?? prCases.size > 0;
+  // A tab names its request by path, which a reviewer recognises; the
+  // correlation id stays in the title.
+  const pathOf = React.useMemo(() => {
+    const m = new Map<string, string>();
+    for (const h of evidence.https) if (h.request_path && !m.has(h.correlation_id)) m.set(h.correlation_id, h.request_path.split("?")[0]);
+    return m;
+  }, [evidence]);
+
   const boundaryNotes = React.useMemo(() => {
     const out: Record<string, string | null> = {};
     for (const [k, v] of Object.entries(scorecard?.per_boundary ?? {}))
@@ -956,7 +1140,11 @@ export default function UnifiedView({
   const caseId = params.get("case");
   const addressedCase = model.cases.find((c) => c.caseId === caseId);
   const caseUnavailable = caseId != null && !addressedCase;
-  const active: CaseModel | undefined = addressedCase ?? model.cases[0];
+  const active: CaseModel | undefined =
+    addressedCase ??
+    model.cases.find((c) => prCases.has(c.caseId)) ??
+    model.cases.find((c) => !c.caseId.startsWith("(")) ??
+    model.cases[0];
 
   // Selection is `?case=<correlation>&node=<graph_node_id>&side=<rec|rep>`.
   // NOT span_path: a span path names a SITE, and 36 of 168 sites here hold more
@@ -966,14 +1154,32 @@ export default function UnifiedView({
   // shallowest ones (1 of 325 on this run: the `HTTP request` root).
   const wantNode = params.get("node") ? Number(params.get("node")) : null;
   const wantSide: Side = params.get("side") === "rep" ? "rep" : "rec";
+  // With no row addressed, a pull request run opens on its first change in
+  // this request, so the story is on screen without a click.
+  const firstPrNode = React.useMemo(() => {
+    if (!overlay || !active || !prCases.has(active.caseId)) return undefined;
+    const walk = (n: SpineNode): SpineNode | undefined =>
+      overlay.at.get(n.key)?.mark === "pr" ? n : n.children.map(walk).find(Boolean);
+    return walk(active.root);
+  }, [overlay, active, prCases]);
   const selectedNode: SpineNode | undefined =
     (wantNode != null && !caseUnavailable
       ? active?.byNode[wantSide].get(wantNode)
-      : undefined) ?? active?.root;
+      : undefined) ?? (wantNode == null ? firstPrNode : undefined) ?? active?.root;
 
   React.useEffect(() => {
     if (wantNode != null && selectedNode) revealExecution();
   }, [wantNode, wantSide, selectedNode?.key]);
+
+  // The tree scrolls on its own; keep the selected row inside its window.
+  React.useEffect(() => {
+    const tree = treeRef.current;
+    const row = tree?.querySelector<HTMLElement>(".uvrow.sel");
+    if (!tree || !row) return;
+    const top = row.offsetTop - tree.offsetTop;
+    if (top < tree.scrollTop || top > tree.scrollTop + tree.clientHeight - row.offsetHeight)
+      tree.scrollTop = Math.max(0, top - tree.clientHeight / 3);
+  });
 
   // A deep link must be able to see what it addressed: opening one expands its
   // ancestors rather than leaving the row hidden inside a collapsed branch.
@@ -1055,7 +1261,12 @@ export default function UnifiedView({
     );
   if (!active) return null;
 
-  const rows = flatten(active.root, collapsed, onlyMarked);
+  const activeHasPr = !!overlay && prCases.has(active.caseId);
+  const rows =
+    activeHasPr && prPath
+      ? flattenPrPath(active.root, collapsed, overlay!.onPath, selectedNode)
+      : flatten(active.root, collapsed, onlyMarked);
+  const quietRecording = !!overlay && !showRecording;
   const hidTotal = model.hiddenTotals.rec + model.hiddenTotals.rep;
   const unattrib = model.unattributed.reduce((a, u) => a + u.total, 0);
 
@@ -1064,11 +1275,11 @@ export default function UnifiedView({
       {selectionUnavailable}
       {evidenceBanner}
       {graphBanner}
-      {impact && (
+      {overlay && prCases.size > 0 && (
         <div className="uvimpact">
           <label className="toggle">
             <input type="checkbox" checked={prOnly} onChange={(e) => setPrOnly(e.target.checked)} />
-            only requests this PR changed
+            only requests this PR changed ({prCases.size})
           </label>
           <span className="hint">
             <span className="imp-dot pr" /> changed by this PR · <span className="imp-dot shared" /> differs as on main ·{" "}
@@ -1077,24 +1288,33 @@ export default function UnifiedView({
         </div>
       )}
       <div className="uvtabs">
-        {model.cases.filter((c) => !prOnly || impact?.get(c.caseId) === "pr" || c.caseId === active.caseId).map((c) => {
+        {[...model.cases]
+          .sort((a, b) => Number(a.caseId.startsWith("(")) - Number(b.caseId.startsWith("(")))
+          .filter((c) => !prOnly || prCases.has(c.caseId) || c.caseId === active.caseId)
+          .map((c) => {
           const on = c.caseId === active.caseId;
-          const imp = impact ? impact.get(c.caseId) ?? "clean" : null;
+          const per = overlay?.perCase.get(c.caseId);
+          const imp = overlay ? (per?.pr ? "pr" : per?.shared ? "shared" : "clean") : null;
           const bad = MARK_ORDER.filter((m) => m !== "matched").reduce(
             (a, m) => a + (c.counts[m] ?? 0),
             0,
           );
+          const label = routeName(c, graphIndex) ?? routeOf(pathOf.get(c.caseId)) ?? c.caseId.slice(0, 8);
           return (
             <button
               key={c.caseId}
               type="button"
               className={on ? "uvtab active" : "uvtab"}
               onClick={() => select(c.root)}
-              title={imp ? `${c.caseId} · ${imp === "pr" ? "changed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : c.caseId}
+              title={`${pathOf.get(c.caseId) ?? ""} ${c.caseId}${imp ? ` · ${imp === "pr" ? "changed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : ""}`.trim()}
             >
-              <b>{imp && <span className={`imp-dot ${imp}`} />}{c.caseId.slice(0, 8)}</b>
+              <b>{imp && <span className={`imp-dot ${imp}`} />}<span className="uvtabname">{label}</span></b>
               <span className="hint">
-                {c.rows} spans{bad > 0 ? ` · ${bad} finding${bad === 1 ? "" : "s"}` : ""}
+                {overlay
+                  ? per?.pr
+                    ? `${per.pr} PR change${per.pr === 1 ? "" : "s"} · ${c.rows} spans`
+                    : `${c.rows} spans`
+                  : `${c.rows} spans${bad > 0 ? ` · ${bad} finding${bad === 1 ? "" : "s"}` : ""}`}
               </span>
             </button>
           );
@@ -1102,12 +1322,24 @@ export default function UnifiedView({
       </div>
 
       <p className="uvexpl">
-        One request per tab. The tree is built from the <b>call ledger</b> — <code>span_path</code>{" "}
-        and <code>graph_node_id</code> are on every call side, and the ledger keeps ancestry the
-        execution graph has lost. Durations come from the graph, hung off the ledger by node id.
+        {overlay
+          ? <>One request per tab, as a tree of the calls it made. <b className="pr-word">Red</b> rows are calls this pull request changed; grey rows differ from the recording the same way on main. Select a row to see what main did there and what this PR does.</>
+          : <>One request per tab, as a tree of the calls it made, each compared with the recording. Select a row to see its evidence.</>}
       </p>
 
       <div className="uvtoolbar">
+        {activeHasPr && (
+          <label className="toggle">
+            <input type="checkbox" checked={prPath} onChange={(e) => setPrPath(e.target.checked)} />
+            only the path to this PR's changes
+          </label>
+        )}
+        {overlay && (
+          <label className="toggle">
+            <input type="checkbox" checked={showRecording} onChange={(e) => setShowRecording(e.target.checked)} />
+            show differences from the recording
+          </label>
+        )}
         <label className="toggle">
           <input
             type="checkbox"
@@ -1145,11 +1377,14 @@ export default function UnifiedView({
           rows would reproduce the failure this view exists to fix, and the
           3,082 unattributable ones have no honest place in any request's tree
           because graph nodes carry no correlation id. */}
-      <p className="uvhidden">
-        <b>{hidTotal.toLocaleString()}</b> execution-graph spans are not on any boundary path and are
-        not rows here: <b>{model.hiddenTotals.transport.toLocaleString()}</b> transport and framing
-        (HTTP/2, hyper, AWS SDK) and <b>{model.hiddenTotals.internal.toLocaleString()}</b> internal
-        application spans that made no instrumented call.
+      <details className="uvhidden">
+        <summary>
+          <b>{hidTotal.toLocaleString()}</b> execution-graph spans are not rows here (transport, framing and
+          internal spans that made no instrumented call).
+        </summary>
+        <b>{model.hiddenTotals.transport.toLocaleString()}</b> transport and framing (HTTP/2, hyper, AWS
+        SDK) and <b>{model.hiddenTotals.internal.toLocaleString()}</b> internal application spans that made
+        no instrumented call.
         {unattrib > 0 && (
           <>
             {" "}
@@ -1160,7 +1395,7 @@ export default function UnifiedView({
         )}{" "}
         Tick <i>reveal framing &amp; transport spans</i> to count them per span, or open a span to
         list them by name and duration.
-      </p>
+      </details>
 
       {showHidden && model.unattributed.length > 0 && (
         <div className="uvunattr">
@@ -1191,7 +1426,7 @@ export default function UnifiedView({
       )}
 
       <div className="uvbody">
-        <div className="uvtree">
+        <div className="uvtree" ref={treeRef}>
           <div className="uvhdr">
             <span className="uvname">span</span>
             <span className="uvdur rec">record</span>
@@ -1205,6 +1440,8 @@ export default function UnifiedView({
               selected={selectedNode?.key === n.key}
               collapsed={collapsed.has(n.key)}
               showHidden={showHidden}
+              pr={overlay?.at.get(n.key)}
+              quietRecording={quietRecording}
               onSelect={(x) => select(x)}
               onToggle={(k) =>
                 setCollapsed((prev) => {
@@ -1225,6 +1462,18 @@ export default function UnifiedView({
             boundaryNotes={boundaryNotes}
             graphIndex={graphIndex}
             scorecard={scorecard}
+            story={
+              overlay?.at.get(selectedNode.key) ? (
+                <PrStory
+                  at={overlay.at.get(selectedNode.key)!}
+                  prCalls={evidence.calls}
+                  mainCalls={mainCalls.data}
+                  mainLoading={mainCalls.isFetching}
+                  mainError={mainCalls.error ? String(mainCalls.error) : null}
+                  onWantMain={against ? () => setWantMain(true) : undefined}
+                />
+              ) : null
+            }
           />
         )}
       </div>

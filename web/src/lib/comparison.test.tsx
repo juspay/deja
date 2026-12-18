@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
 import { acceptedBodyReasons, callComparisonText, deltaRequestCounts, deltaReviewCounts, httpJudgment, joinDeltaResponses, responseFinding, responseMark, SAME_AS_RECORDING } from "./comparison";
 import { CallComparison, CorrelationOutcome, ResponseEvidence } from "../components/Comparison";
-import { BoundaryObservations, FieldTable, Headline, SideCell, impactByRequest, sharedParent } from "../components/DeltaSummary";
+import { BoundaryObservations, FieldTable, Headline, SideCell, sharedParent } from "../components/DeltaSummary";
 import { groupCharged } from "./acknowledge";
 import { buildSpine } from "./spine";
 import { failureLead, resultOf } from "./result";
@@ -615,16 +615,6 @@ describe("opening a finding", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
-});
-
-describe("request impact on a pull request run", () => {
-  it("marks a request the PR changed over one that differs only as main does", () => {
-    const at = (correlation: string, bucket: DeltaRow["bucket"]): DeltaRow => ({ ...deltaRow("$.a", bucket), address: { kind: "body", correlation, request_sequence: 0, json_path: "$.a" } });
-    const m = impactByRequest(delta([at("r1", "inherited"), at("r1", "introduced"), at("r2", "inherited"), at("r3", "resolved")]));
-    expect(m.get("r1")).toBe("pr");
-    expect(m.get("r2")).toBe("shared");
-    expect(m.has("r3")).toBe(false);
   });
 });
 

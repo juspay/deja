@@ -13,6 +13,7 @@ import {
   deltaUnavailable,
 } from "../lib/api";
 import { candidateRef } from "../lib/result";
+import { changeLabel } from "../lib/prOverlay";
 import { useDebug, withDebug } from "../lib/debug";
 import { comparedDiffs, pollPending, readState, sealLine } from "../lib/deltaPanel";
 import { AcknowledgeLine } from "./Acknowledgements";
@@ -492,7 +493,7 @@ export function sharedParent(rows: DeltaRow[]): { label: string; full: string } 
   return { label: name, full: via.join("\n") };
 }
 
-type Shape = { key: string; rows: DeltaRow[]; blocking: boolean; family: string };
+type Shape = { key: string; rows: DeltaRow[]; blocking: boolean; label: string };
 
 /** Rows that are the same change — same call at the same place, same lane
  *  hint — as one shape, blocking first, then the most requests first. */
@@ -500,19 +501,20 @@ function shapesOf(rows: DeltaRow[]): Shape[] {
   const by = new Map<string, Shape>();
   for (const row of rows) {
     const key = shapeKey(row);
-    const family = deltaFamily(row.bucket);
+    // Named from what main and the PR did, not from the bucket: an
+    // "introduced" row is usually a call main made as recorded and the PR
+    // makes differently, which is not a new call.
+    const label = changeLabel(row);
     const shape = by.get(key);
-    if (!shape) by.set(key, { key, rows: [row], blocking: row.blocking, family });
+    if (!shape) by.set(key, { key, rows: [row], blocking: row.blocking, label });
     else {
       shape.rows.push(row);
       shape.blocking ||= row.blocking;
-      if (shape.family !== family) shape.family = "changed or new";
+      if (shape.label !== label) shape.label = "call changed";
     }
   }
   return [...by.values()].sort((a, b) => Number(b.blocking) - Number(a.blocking) || b.rows.length - a.rows.length || a.key.localeCompare(b.key));
 }
-
-const FAMILY_LABEL: Record<string, string> = { introduced: "new call", changed: "changed call" };
 
 /** Every boundary uses the same published address; hosts are not connector identities.
  *  `callsLoading`: the call ledger is still on its way. Until it arrives every
@@ -573,7 +575,7 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
                     <code>{first.boundary} · {first.operation}</code>
                     <span className="hint">{where} · {lane ? `${lane.connector} · ${lane.flow}` : "no connector call"}</span>
                   </span>
-                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{shape.blocking ? "blocking" : "informational"} · {FAMILY_LABEL[shape.family] ?? shape.family}</span></span>
+                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{shape.blocking ? "blocking" : "informational"} · {shape.label}</span></span>
                   <span className="n">{n} request{n === 1 ? "" : "s"}</span>
                 </summary>
                 {table(shape.rows, true)}
@@ -595,21 +597,6 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
 // exported blocks
 
 /** One line for a run that exists to be measured against, not judged. */
-/** Each request's part in the pull request's delta: "pr" when it holds a change
- *  the pull request introduced or changed, "shared" when it differs from the
- *  recording only the way main's run does. A request in neither is clean. */
-export type RequestImpact = "pr" | "shared";
-export function impactByRequest(d: Delta): Map<string, RequestImpact> {
-  const out = new Map<string, RequestImpact>();
-  for (const r of d.rows) {
-    const fam = deltaFamily(r.bucket);
-    const id = r.address.correlation;
-    if (fam === "introduced" || fam === "changed") out.set(id, "pr");
-    else if (fam === "inherited" && !out.has(id)) out.set(id, "shared");
-  }
-  return out;
-}
-
 export function BaselineNote({ run, label }: { run: string; label?: string }) {
   return (
     <p className="hint delta-baseline-note">
