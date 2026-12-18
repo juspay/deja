@@ -74,3 +74,47 @@ export function changeOf(run: RunSummaryRow): string | null {
   if (p?.label) return p.label;
   return p?.github?.pr_number ? `PR #${p.github.pr_number}` : null;
 }
+
+type Link = { label: string; href: string };
+
+/**
+ * The pull request and commit a run stands for, as links to GitHub.
+ *
+ * Built only from a well-formed `github` block — `owner/name`, a positive PR
+ * number, a hex head sha — so a malformed row renders no link rather than a
+ * URL pointing somewhere unintended. A part that is malformed is left out.
+ */
+export function githubLinksOf(run: Pick<RunSummaryRow, "params">): { pr: Link | null; commit: Link | null } {
+  const g = runParams(run)?.github;
+  const repo = typeof g?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(g.repo) ? g.repo : null;
+  if (!g || !repo) return { pr: null, commit: null };
+  const pr = Number.isSafeInteger(g.pr_number) && g.pr_number > 0
+    ? { label: `PR #${g.pr_number}`, href: `https://github.com/${repo}/pull/${g.pr_number}` }
+    : null;
+  const commit = typeof g.head_sha === "string" && /^[0-9a-f]{7,40}$/i.test(g.head_sha)
+    ? { label: g.head_sha.slice(0, 10), href: `https://github.com/${repo}/commit/${g.head_sha}` }
+    : null;
+  return { pr, commit };
+}
+
+/** The comment that re-runs a pull request's replay through the pipeline. */
+export const RETRY_COMMAND = "/replay";
+
+/**
+ * Where to retry this run, or null when a `/replay` comment would not retry it.
+ *
+ * Retrying goes through the pull request on purpose: the pipeline that answers
+ * `/replay` is the one that owns the pull request's check and comment, so a
+ * retry started anywhere else would leave both reading the old result. Hence
+ * none for a baseline (it is retried with its pull request), a merge-queue run
+ * (`/replay` replays the pull request's head, not the queue commit), a run with
+ * no pull request, or one that has not finished.
+ */
+export function retryOf(run: Pick<RunSummaryRow, "params" | "state">): { href: string } | null {
+  const p = runParams(run);
+  if (!p?.github || p.purpose === "baseline") return null;
+  if ((p.label ?? "").startsWith(QUEUE_LABEL)) return null;
+  if (!["completed", "failed"].includes((run.state || "").toLowerCase())) return null;
+  const { pr } = githubLinksOf(run);
+  return pr ? { href: pr.href } : null;
+}

@@ -16,7 +16,7 @@
 // that, so `agree` below states it directly.
 
 import { describe, expect, test } from "vitest";
-import { resultOf, type ResultState } from "./result";
+import { baselineContext, resultOf, type ResultState } from "./result";
 import type { RunRow, RunSummaryRow, Scorecard, ScorecardDigest } from "./api";
 
 /**
@@ -361,5 +361,29 @@ describe("REPRODUCED is reachable from exactly one place", () => {
   test("only rung 7 produces a good tone", () => {
     const green = LADDER.filter((c) => resultOf(asFullRow(c.facts)).tone === "good");
     expect(green.map((c) => c.rung)).toEqual([7]);
+  });
+});
+
+describe("baselineContext", () => {
+  const spec = { kind: "prebuilt_image", image: "img" };
+  const pr = (state: string, params: Record<string, unknown> = { candidate_spec: spec, delta_against: "main-run" }) =>
+    ({ ...asSummaryRow({ state, mode: "replay", scored: null }), params }) as RunSummaryRow;
+  const main = (state: string) =>
+    ({ ...asSummaryRow({ state, mode: "replay", scored: null }), run_id: "main-run", params: { candidate_spec: spec, purpose: "baseline" } }) as RunSummaryRow;
+
+  test("a failed pull request run whose baseline failed too: shared", () => {
+    expect(baselineContext(pr("failed"), main("failed"))).toMatchObject({ shared: true });
+  });
+  test("a failed pull request run whose baseline completed: this build's own", () => {
+    expect(baselineContext(pr("failed"), main("completed"))).toMatchObject({ shared: false });
+  });
+  test("a baseline still running says so and claims nothing", () => {
+    expect(baselineContext(pr("failed"), main("running"))).toMatchObject({ shared: null });
+  });
+  test("no statement for a run that did not fail, names no baseline, is a baseline, or whose baseline was not read", () => {
+    expect(baselineContext(pr("completed"), main("failed"))).toBeNull();
+    expect(baselineContext(pr("failed", { candidate_spec: spec }), main("failed"))).toBeNull();
+    expect(baselineContext(main("failed"), main("failed"))).toBeNull();
+    expect(baselineContext(pr("failed"), undefined)).toBeNull();
   });
 });

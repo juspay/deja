@@ -218,6 +218,37 @@ export function resultOf(run: ScoredRun): RunResult {
 }
 
 /**
+ * What main's baseline run says about a pull request run that failed.
+ *
+ * A failed run has no verdict, so the first question about it is whose failure
+ * it is. The pipeline replays main at the merge-base beside every pull
+ * request; when that run failed too, the failure is not specific to the pull
+ * request (on 2026-12-17 a config crash failed main and the pull request alike). When
+ * main completed, the failure belongs to this build. Stated as what the
+ * baseline did, never as a cause: both runs failing says the failure is
+ * shared, not why.
+ *
+ * Null when it does not apply — the run did not fail, names no baseline, or is
+ * a baseline itself — or when the baseline has not been read.
+ */
+export function baselineContext(
+  run: ScoredRun,
+  baseline: ScoredRun | null | undefined,
+): { shared: boolean | null; text: string } | null {
+  if ((run.state || "").toLowerCase() !== "failed") return null;
+  const p = runParams(run);
+  if (!p?.delta_against || p.purpose === "baseline" || !baseline) return null;
+  const state = (baseline.state || "").toLowerCase();
+  if (state === "failed") {
+    return { shared: true, text: "Main's baseline run failed too, so this failure is not specific to this pull request." };
+  }
+  if (state === "completed") {
+    return { shared: false, text: "Main's baseline run completed on the same recording, so this failure is specific to this pull request's build." };
+  }
+  return { shared: null, text: "Main's baseline run has not finished yet." };
+}
+
+/**
  * The WHAT HAPPENED column: the server's own sentence about this run.
  * `verdict.reason` when it was scored, `failure.message` when it was not.
  */
