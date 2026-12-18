@@ -86,7 +86,7 @@ type Link = { label: string; href: string };
  */
 export function githubLinksOf(run: Pick<RunSummaryRow, "params">): { pr: Link | null; commit: Link | null } {
   const g = runParams(run)?.github;
-  const repo = typeof g?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(g.repo) ? g.repo : null;
+  const repo = typeof g?.repo === "string" && /^[A-Za-z0-9-]+\/(?!\.\.?$)[\w.-]+$/.test(g.repo) ? g.repo : null;
   if (!g || !repo) return { pr: null, commit: null };
   const pr = Number.isSafeInteger(g.pr_number) && g.pr_number > 0
     ? { label: `PR #${g.pr_number}`, href: `https://github.com/${repo}/pull/${g.pr_number}` }

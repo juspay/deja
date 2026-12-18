@@ -2,7 +2,7 @@ import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, ChangeReach } from "../lib/api";
-import { baselineContext, candidateRef, resultOf, RunResult } from "../lib/result";
+import { baselineContext, baselinePollMs, candidateRef, resultOf, RunResult } from "../lib/result";
 import { stageElapsedMs, useDebug, withDebug } from "../lib/debug";
 import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
@@ -691,7 +691,10 @@ function BaselineContextLine({ run }: { run: RunRow }) {
     queryKey: ["run", against],
     queryFn: () => api.run(against),
     enabled: failed && !!against,
+    // Window-focus refetch is off app-wide, so an unfinished baseline is polled until it settles.
+    refetchInterval: (q) => baselinePollMs(q.state.data?.state),
   });
+  if (failed && against && baseline.isError) return <p className="hint">Main's baseline run could not be read.</p>;
   const said = baselineContext(run, baseline.data);
   if (!said) return null;
   return (
@@ -734,6 +737,8 @@ export default function ReportPage() {
   const { runId = "" } = useParams();
   const debug = useDebug();
   const location = useLocation();
+  // Opening debug keeps the case/node/side the reader is on.
+  const debugHref = withDebug(location.pathname + location.search, true);
   const runsUrl = location.state?.runsUrl;
   const returnTo = typeof runsUrl === "string" && (runsUrl === "/runs" || runsUrl.startsWith("/runs?")) ? runsUrl : "/runs";
   const [, setParams] = useSearchParams();
@@ -882,14 +887,14 @@ export default function ReportPage() {
         <p className="hint">
           Nothing was scored, so there is no evidence to report. The failure above is all that is
           known
-          {!debug && <> — <Link to={withDebug(`/r/${r.run_id}`, true)}>show the stage history and logs</Link></>}.
+          {!debug && <> — <Link to={debugHref} state={location.state}>show the stage history and logs</Link></>}.
         </p>
       )}
 
       {debug && <DebugSection run={r} result={result} />}
       {!debug && (
         <p className="hint debughint">
-          Need the raw sources? <Link to={withDebug(`/r/${r.run_id}`, true)}>Show stages, logs, artifacts and the run row</Link>{" "}
+          Need the raw sources? <Link to={debugHref} state={location.state}>Show stages, logs, artifacts and the run row</Link>{" "}
           (<code>?debug=1</code>).
         </p>
       )}

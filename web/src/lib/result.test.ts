@@ -16,7 +16,7 @@
 // that, so `agree` below states it directly.
 
 import { describe, expect, test } from "vitest";
-import { baselineContext, resultOf, type ResultState } from "./result";
+import { baselineContext, baselinePollMs, resultOf, type ResultState } from "./result";
 import type { RunRow, RunSummaryRow, Scorecard, ScorecardDigest } from "./api";
 
 /**
@@ -377,6 +377,11 @@ describe("baselineContext", () => {
   test("a failed pull request run whose baseline completed: this build's own", () => {
     expect(baselineContext(pr("failed"), main("completed"))).toMatchObject({ shared: false });
   });
+  test("a baseline on a different recording claims nothing, whatever its state", () => {
+    const other = (state: string) => ({ ...main(state), recording_id: "another-tape" }) as RunSummaryRow;
+    expect(baselineContext(pr("failed"), other("failed"))).toMatchObject({ shared: null });
+    expect(baselineContext(pr("failed"), other("completed"))?.text).toContain("different recording");
+  });
   test("a baseline still running says so and claims nothing", () => {
     expect(baselineContext(pr("failed"), main("running"))).toMatchObject({ shared: null });
   });
@@ -385,5 +390,14 @@ describe("baselineContext", () => {
     expect(baselineContext(pr("failed", { candidate_spec: spec }), main("failed"))).toBeNull();
     expect(baselineContext(main("failed"), main("failed"))).toBeNull();
     expect(baselineContext(pr("failed"), undefined)).toBeNull();
+  });
+});
+
+describe("baselinePollMs", () => {
+  test("re-reads an unfinished or unread baseline, and stops once it settles", () => {
+    expect(baselinePollMs("pending")).toBe(5000);
+    expect(baselinePollMs("running")).toBe(5000);
+    expect(baselinePollMs(undefined)).toBe(5000);
+    expect(["completed", "failed", "cancelled"].map(baselinePollMs)).toEqual([false, false, false]);
   });
 });

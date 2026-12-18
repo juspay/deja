@@ -59,6 +59,9 @@ describe("githubLinksOf", () => {
   });
   test("malformed parts are dropped rather than linked", () => {
     expect(githubLinksOf(run("x", { github: { repo: "evil.example/../x y", pr_number: 1, head_sha: sha } }))).toEqual({ pr: null, commit: null });
+    for (const repo of ["../..", "juspay/..", "ju.spay/x", "juspay/."]) {
+      expect(githubLinksOf(run("z", { github: { repo, pr_number: 1, head_sha: sha } })).pr).toBeNull();
+    }
     const l = githubLinksOf(run("y", { github: { repo: "juspay/hyperswitch", pr_number: 0, head_sha: "not-a-sha" } }));
     expect(l).toEqual({ pr: null, commit: null });
   });

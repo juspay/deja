@@ -41,6 +41,8 @@ export function stageElapsedMs(
   const start = new Date(stage.started_at).getTime();
   const stageEnd = stage.finished_at ? new Date(stage.finished_at).getTime() : null;
   const runEnd = runFinishedAt ? new Date(runFinishedAt).getTime() : null;
+  // A stage begun after the run ended is measured on its own; an open one counts as 0, never to now.
+  if (runEnd !== null && start >= runEnd) return { ms: stageEnd === null ? 0 : Math.max(0, stageEnd - start), lateMs: 0 };
   const end = runEnd === null ? stageEnd ?? now : Math.min(stageEnd ?? runEnd, runEnd);
   const lateMs = runEnd !== null && stageEnd !== null && stageEnd > runEnd ? stageEnd - runEnd : 0;
   return { ms: Math.max(0, end - start), lateMs };

@@ -239,6 +239,10 @@ export function baselineContext(
   const p = runParams(run);
   if (!p?.delta_against || p.purpose === "baseline" || !baseline) return null;
   const state = (baseline.state || "").toLowerCase();
+  // A baseline on another recording replayed other traffic: its outcome says nothing about this one.
+  if ((run.recording_id ?? "") !== (baseline.recording_id ?? "")) {
+    return { shared: null, text: "Main's baseline run replayed a different recording, so it cannot say whether this failure is specific to this pull request." };
+  }
   if (state === "failed") {
     return { shared: true, text: "Main's baseline run failed too, so this failure is not specific to this pull request." };
   }
@@ -246,6 +250,11 @@ export function baselineContext(
     return { shared: false, text: "Main's baseline run completed on the same recording; only this pull request's run failed. A retry tells a one-off failure from one this build causes." };
   }
   return { shared: null, text: "Main's baseline run has not finished yet." };
+}
+
+/** How often to re-read a baseline run: every 5 s until it settles, then never. */
+export function baselinePollMs(state: string | null | undefined): number | false {
+  return ["completed", "failed", "cancelled"].includes((state || "").toLowerCase()) ? false : 5000;
 }
 
 /**
