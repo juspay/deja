@@ -1167,6 +1167,25 @@ th.col-rec { color: var(--green-fg); } th.col-main { color: #9db0c8; } th.col-pr
 .chip.proposed { background: rgba(210,153,34,0.14); color: var(--amber-fg); }
 .chip.stale { background: rgba(248,81,73,0.14); color: var(--red-fg); }
 .delta-ack { display: grid; gap: var(--s3); }
+/* Boundary changes, one row per shape: the call, where it sits, its lane
+   hint, the kind of change and how many requests; open for the requests. */
+.shape-parent { margin: 0; color: var(--text-muted); }
+.shapes { display: grid; }
+.shape { border-top: 1px solid var(--border); }
+.shape:last-child { border-bottom: 1px solid var(--border); }
+.shape > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr) 130px 100px; gap: var(--s3); align-items: center; padding: var(--s2) 0; }
+.shape > summary::-webkit-details-marker { display: none; }
+.shape > summary:hover { background: var(--surface-overlay); }
+.shape > summary .what { display: grid; gap: 2px; min-width: 0; }
+.shape > summary .what code::before { content: "▸ "; color: var(--text-faint); }
+.shape[open] > summary .what code::before { content: "▾ "; }
+.shape > summary .n { color: var(--text-muted); text-align: right; }
+.shape > table { margin: 0 0 var(--s3) var(--s4); width: calc(100% - var(--s4)); }
+/* What is left to do about the verdict, inside the verdict box. */
+.ack-line { color: var(--text); }
+.ack-line.tone-acknowledged { color: var(--text-muted); }
+/* Supporting evidence below PR impact, one line each until opened. */
+.report-fold { margin-top: var(--s4); }
 .delta-ack-verdict { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); padding: var(--s3) var(--s4); display: flex; gap: var(--s4); align-items: flex-start; }
 .delta-ack-verdict.tone-good { border-left-color: var(--green); }
 .delta-ack-verdict.tone-acknowledged { border-left-color: var(--accent); }

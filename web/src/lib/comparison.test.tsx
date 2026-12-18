@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
 import { acceptedBodyReasons, callComparisonText, deltaRequestCounts, deltaReviewCounts, httpJudgment, joinDeltaResponses, responseFinding, responseMark, SAME_AS_RECORDING } from "./comparison";
 import { CallComparison, CorrelationOutcome, ResponseEvidence } from "../components/Comparison";
-import { BoundaryObservations, FieldTable, Headline, SideCell } from "../components/DeltaSummary";
+import { BoundaryObservations, FieldTable, Headline, SideCell, sharedParent } from "../components/DeltaSummary";
+import { groupCharged } from "./acknowledge";
 import { buildSpine } from "./spine";
 import { resultOf } from "./result";
 
@@ -507,6 +508,42 @@ describe("review evidence hierarchy", () => {
     expect(loading).not.toContain("not published");
     const loaded = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
     expect(loaded).toContain("not published at this exact address");
+  });
+
+  it("groups the PR's boundary changes into shapes, the same count the acknowledge page uses", () => {
+    const at = (correlation: string, op: string, path: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: op, span_path: path, recorded_event: 1, occurrence: 0 });
+    const encrypt = "HTTP request>ROOT_SPAN>payments_confirm>create_event>crypto_operation>encrypt_via_api";
+    const send = "HTTP request>ROOT_SPAN>payments_confirm>create_event>trigger_webhook>send_request";
+    const rows = [
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-b", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "send_request", send) },
+    ];
+    const d = delta(rows);
+    const html = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
+    expect(html.match(/<details class="shape"/g)).toHaveLength(2);
+    expect(groupCharged(d)).toHaveLength(2);
+    expect(html).toContain("2 shapes (2 blocking) · 3 observations in 2 requests");
+    expect(html).toContain("2 requests");
+    // Where they are, by the span they share; never a cause.
+    expect(html).toContain("All 2 shapes are under");
+    expect(sharedParent(rows)?.label).toBe("create_event");
+  });
+
+  it("names no shared parent when the changes share only the request's root", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "db", operation: "find", span_path: path, recorded_event: 1, occurrence: 0 } });
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find"), at("HTTP request>ROOT_SPAN>b>find")])).toBeNull();
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find")])).toBeNull();
+  });
+
+  it("finds the shared span when two flows reach it", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "km", operation: "encrypt", span_path: path, recorded_event: 1, occurrence: 0 } });
+    const parent = sharedParent([
+      at("HTTP request>ROOT_SPAN>payments_confirm>core>raise_webhook>crypto>encrypt"),
+      at("HTTP request>ROOT_SPAN>payments_retrieve>core>raise_webhook>send"),
+    ]);
+    expect(parent?.label).toBe("raise_webhook");
+    expect(parent?.full.split("\n")).toHaveLength(2);
   });
 
   it("keeps ledger-published exact node anchors navigable when the optional execution graph is missing", () => {
