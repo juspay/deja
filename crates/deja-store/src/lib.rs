@@ -1789,6 +1789,15 @@ impl Store {
     /// Filter the full history before applying a keyset page. Queue baselines
     /// follow their dependents even when those dependents are on another page;
     /// a baseline also used by a normal PR remains on its system's list.
+    ///
+    /// A run's dependents are looked up per row, through the index on
+    /// `params ->> 'delta_against'`, so the scan walks `created_at DESC` and
+    /// stops at the LIMIT. They were an aggregate over every run joined to the
+    /// page, which made a filtered page read the whole table, and every
+    /// matching row's scorecard, before it could stop.
+    ///
+    /// The search text includes the baseline a run is measured against, so
+    /// searching a baseline's id finds the runs measured against it.
     pub async fn page_run_summaries(
         &self,
         default_system: &str,
@@ -1798,21 +1807,19 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<RunSummaryRow>, sqlx::Error> {
         let query = format!(
-            "WITH dependents AS (
-                SELECT params ->> 'delta_against' AS baseline,
-                    bool_or(starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_queue,
-                    bool_or(NOT starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_pr
-                FROM replay_runs
-                WHERE params ->> 'delta_against' IS NOT NULL
-                GROUP BY params ->> 'delta_against'
-             ), scoped AS (
+            "WITH scoped AS (
                 SELECT r.*,
                     CASE WHEN starts_with(COALESCE(r.params ->> 'label', ''), 'MQ · ')
                         OR (COALESCE(d.has_queue, false) AND NOT COALESCE(d.has_pr, false))
                     THEN 'merge-queue'
                     ELSE COALESCE(NULLIF(r.params ->> 'system_under_test', ''), $1)
                     END AS list_scope
-                FROM replay_runs r LEFT JOIN dependents d ON d.baseline = r.run_id
+                FROM replay_runs r LEFT JOIN LATERAL (
+                    SELECT bool_or(starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_queue,
+                        bool_or(NOT starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_pr
+                    FROM replay_runs
+                    WHERE params ->> 'delta_against' = r.run_id
+                ) d ON true
              )
              {RUN_SUMMARY_SELECT} FROM scoped
              WHERE ($2::text IS NULL OR list_scope = $2)
@@ -1820,7 +1827,7 @@ impl Store {
                     run_id, recording_id, candidate::text, created_by,
                     failure ->> 'message', scorecard #>> '{{verdict,reason}}',
                     expectation, params ->> 'label', params #>> '{{github,pr_number}}',
-                    list_scope)), lower($3)) > 0)
+                    params ->> 'delta_against', list_scope)), lower($3)) > 0)
                AND ($4::timestamptz IS NULL OR (created_at, run_id) < ($4, $5))
              ORDER BY created_at DESC, run_id DESC LIMIT $6"
         );
@@ -2702,12 +2709,18 @@ mod tests {
         store.insert_run(&queued, "replay", None, &serde_json::json!({}),
             &serde_json::json!({ "system_under_test": system, "label": "MQ · PR #1", "delta_against": baseline }), None, "test").await.unwrap();
         // Looking up just the baseline must still see the off-page dependent.
+        // The search also finds the dependent itself, which names the baseline.
         let queue_page = store
-            .page_run_summaries("default", Some("merge-queue"), Some(&baseline), None, 1)
+            .page_run_summaries("default", Some("merge-queue"), Some(&baseline), None, 2)
             .await
             .unwrap();
-        assert_eq!(queue_page.len(), 1);
-        assert_eq!(queue_page[0].run_id, baseline);
+        assert_eq!(
+            queue_page
+                .iter()
+                .map(|r| r.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![queued.as_str(), baseline.as_str()]
+        );
         let plain = format!("{prefix}-plain");
         store
             .insert_run(
@@ -2722,12 +2735,12 @@ mod tests {
             .await
             .unwrap();
         let shared = store
-            .page_run_summaries("default", Some(&system), Some(&baseline), None, 1)
+            .page_run_summaries("default", Some(&system), Some(&baseline), None, 3)
             .await
             .unwrap();
         assert_eq!(
-            shared.len(),
-            1,
+            shared.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
+            vec![plain.as_str(), baseline.as_str()],
             "a baseline shared with a plain PR belongs to the system"
         );
         let legacy = format!("{prefix}-legacy");
@@ -2752,6 +2765,90 @@ mod tests {
             1,
             "legacy rows use the deployment default"
         );
+        sqlx::query("DELETE FROM replay_runs WHERE starts_with(run_id, $1)")
+            .bind(&prefix)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Which list each run lands on, and in what order, for every way a
+    /// baseline is used: by the merge queue only, by a PR only, and by both.
+    #[tokio::test]
+    async fn run_history_scopes_baselines_by_their_dependents_and_search_finds_them() {
+        let Some(store) = store_under_test().await else {
+            eprintln!("skipped: DEJA_TEST_DB_URL is not set");
+            return;
+        };
+        let prefix = unique("history-scope");
+        let system = format!("{prefix}-sys");
+        let id = |name: &str| format!("{prefix}-{name}");
+        // (name, label, baseline it is measured against), oldest first.
+        let fixture: [(&str, Option<&str>, Option<&str>); 8] = [
+            ("queue-base", None, None),
+            ("queue-run", Some("MQ · PR #7"), Some("queue-base")),
+            ("pr-base", None, None),
+            ("pr-run", Some("PR #8"), Some("pr-base")),
+            ("shared-base", None, None),
+            ("shared-pr", Some("PR #9"), Some("shared-base")),
+            ("shared-queue", Some("MQ · PR #9"), Some("shared-base")),
+            ("plain", None, None),
+        ];
+        for (minute, (name, label, against)) in fixture.iter().enumerate() {
+            let mut params = serde_json::json!({ "system_under_test": system });
+            if let Some(label) = label {
+                params["label"] = serde_json::json!(label);
+            }
+            match against {
+                Some(base) => params["delta_against"] = serde_json::json!(id(base)),
+                None => params["purpose"] = serde_json::json!("baseline"),
+            }
+            sqlx::query(
+                "INSERT INTO replay_runs (run_id, mode, params, created_at)
+                 VALUES ($1, 'replay', $2, '2001-01-01Z'::timestamptz + make_interval(mins => $3))",
+            )
+            .bind(id(name))
+            .bind(&params)
+            .bind(minute as i32)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        let page = |system: Option<String>, search: String| {
+            let store = &store;
+            async move {
+                store
+                    .page_run_summaries("default", system.as_deref(), Some(&search), None, 100)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.run_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ids = |names: &[&str]| names.iter().map(|n| id(n)).collect::<Vec<_>>();
+
+        assert_eq!(
+            page(Some(system.clone()), prefix.clone()).await,
+            ids(&["plain", "shared-pr", "shared-base", "pr-run", "pr-base"]),
+            "the system list keeps PR-used baselines and drops queue runs and queue-only baselines"
+        );
+        assert_eq!(
+            page(Some("merge-queue".to_owned()), prefix.clone()).await,
+            ids(&["shared-queue", "queue-run", "queue-base"]),
+            "the queue list holds queue runs and queue-only baselines"
+        );
+        assert_eq!(
+            page(None, id("pr-base")).await,
+            ids(&["pr-run", "pr-base"]),
+            "searching a baseline's id finds the runs measured against it"
+        );
+        assert_eq!(
+            page(Some(system.clone()), id("queue-base")).await,
+            Vec::<String>::new(),
+            "a queue-only baseline and its queue run stay off the system list"
+        );
+
         sqlx::query("DELETE FROM replay_runs WHERE starts_with(run_id, $1)")
             .bind(&prefix)
             .execute(&store.pool)

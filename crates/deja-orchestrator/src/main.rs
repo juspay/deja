@@ -71,7 +71,8 @@ struct AppState {
     cd: Option<Arc<deja_orchestrator::cd::CdConfig>>,
     /// One process-wide lock serializes baseline re-points with file-side
     /// RunEvent read-modify-writes, preventing either snapshot from overwriting
-    /// the other's changes. Store-only events do not need the file lock.
+    /// the other's changes. Store-only events do not need the file lock. The
+    /// run scheduler takes it too, to write a queued run's position.
     repoints: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -292,6 +293,10 @@ async fn main() {
                 // SUSPENDED and this loop resumes it when the pool has room.
                 deja_orchestrator::executor::scheduler::spawn(
                     store.clone(),
+                    deja_orchestrator::executor::scheduler::LiveRecords {
+                        root: state.root.clone(),
+                        lock: state.repoints.clone(),
+                    },
                     k.incluster.clone(),
                     k.cfg.clone(),
                     k.scheduler_capacity,
