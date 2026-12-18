@@ -73,10 +73,10 @@ function RunHeader({ run }: { run: RunRow }) {
         </div>
         {(gh.pr || gh.commit) && (
           <div>
-            <dt>pull request</dt>
+            <dt>{params?.purpose === "baseline" || !gh.pr ? "commit" : "pull request"}</dt>
             <dd>
-              {gh.pr && <a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a>}
-              {gh.pr && gh.commit && " @ "}
+              {gh.pr && params?.purpose !== "baseline" && <a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a>}
+              {gh.pr && params?.purpose !== "baseline" && gh.commit && " @ "}
               {gh.commit && <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer" title="head commit">{gh.commit.label}</a>}
             </dd>
           </div>

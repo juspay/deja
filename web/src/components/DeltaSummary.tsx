@@ -598,11 +598,12 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
 
 /** One line for a run that exists to be measured against, not judged. */
 export function BaselineNote({ run, label }: { run: string; label?: string }) {
+  const debug = useDebug();
   return (
     <p className="hint delta-baseline-note">
       This is a <b>baseline</b> run{label ? `: ${label}` : ""}. Main replayed on the recording so that pull requests branched
       from it can be measured against it. Its own verdict against the recording measures fidelity separately. A difference can reflect source drift or a replay problem; comparing both runs helps separate shared evidence from PR-specific changes.
-      {" "}<Link to={`/runs?q=${encodeURIComponent(run)}`}>PR runs measured against this baseline →</Link>
+      {" "}<Link to={withDebug(`/runs?q=${encodeURIComponent(run)}`, debug)}>PR runs measured against this baseline →</Link>
     </p>
   );
 }

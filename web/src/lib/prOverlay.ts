@@ -42,8 +42,8 @@ export type PrOverlay = {
   at: Map<string, PrAt>;
   /** Keys of every node on a path from a request's root to a PR change. */
   onPath: Set<string>;
-  /** Per request: how many rows the PR changed, and how many it shares with main. */
-  perCase: Map<string, { pr: number; shared: number }>;
+  /** Per request: how many rows the PR changed, fixed, and shares with main. */
+  perCase: Map<string, { pr: number; fixed: number; shared: number }>;
   /** Rows whose request has no tree at all here. Counted, never dropped. */
   unplaced: number;
 };
@@ -78,7 +78,7 @@ export function overlayOf(d: Delta, cases: CaseModel[]): PrOverlay {
   const roots = new Map(cases.map((c) => [c.caseId, c.root]));
   const at = new Map<string, PrAt>();
   const onPath = new Set<string>();
-  const perCase = new Map<string, { pr: number; shared: number }>();
+  const perCase = new Map<string, { pr: number; fixed: number; shared: number }>();
   let unplaced = 0;
   for (const r of d.rows) {
     const mark = markOfRow(r);
@@ -93,8 +93,9 @@ export function overlayOf(d: Delta, cases: CaseModel[]): PrOverlay {
       cur.rows.push(r);
       if (RANK[mark] < RANK[cur.mark]) cur.mark = mark;
     } else at.set(n.key, { mark, rows: [r] });
-    const counts = perCase.get(n.caseId) ?? { pr: 0, shared: 0 };
+    const counts = perCase.get(n.caseId) ?? { pr: 0, fixed: 0, shared: 0 };
     if (mark === "pr") counts.pr += 1;
+    if (mark === "fixed") counts.fixed += 1;
     if (mark === "shared") counts.shared += 1;
     perCase.set(n.caseId, counts);
     if (mark === "pr") {

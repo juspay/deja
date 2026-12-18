@@ -115,7 +115,8 @@ export function resultOf(run: ScoredRun): RunResult {
   // 1. Still moving. "queued" is its own label: waiting for a slot and
   // replaying are different answers to "is it doing anything?".
   if (!TERMINAL.has(state)) {
-    const queued = state === "queued" || !state;
+    // Runs are stored 'pending'; "queued" is a stage. Same rule as the scheduler (scheduler.rs QUEUED_STAGE).
+    const queued = ["", "pending", "queued"].includes(state) && (!run.live?.stage || run.live.stage.startsWith("queued"));
     const stage = liveStageOf(run);
     return {
       state: "RUNNING",
@@ -260,10 +261,6 @@ export function baselinePollMs(state: string | null | undefined): number | false
   return ["completed", "failed", "cancelled"].includes((state || "").toLowerCase()) ? false : 5000;
 }
 
-/**
- * The WHAT HAPPENED column: the server's own sentence about this run.
- * `verdict.reason` when it was scored, `failure.message` when it was not.
- */
 /** Where a run that is still moving is, from its worker's live state:
  *  "[4/6] seeding sidecar stores", or the queue's own words while it waits.
  *  Null when the row carries no live state. */
@@ -288,6 +285,10 @@ export function failureLead(text: string): { lead: string; firstError: string | 
   return { lead, firstError: fe ? fe[0] : null, rest: rest || null };
 }
 
+/**
+ * The WHAT HAPPENED column: the server's own sentence about this run.
+ * `verdict.reason` when it was scored, `failure.message` when it was not.
+ */
 export function whatHappened(run: ScoredRun): string | null {
   return digestOf(run)?.reason?.trim() || failureText(run);
 }

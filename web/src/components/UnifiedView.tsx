@@ -1107,7 +1107,8 @@ export default function UnifiedView({
 
   const overlay = React.useMemo(() => (delta ? overlayOf(delta, model.cases) : null), [delta, model]);
   const prCases = React.useMemo(
-    () => new Set([...(overlay?.perCase ?? new Map<string, { pr: number }>()).entries()].filter(([, c]) => c.pr > 0).map(([k]) => k)),
+    // A request the PR fixed is one it changed too: it must not fall under "same as main".
+    () => new Set([...(overlay?.perCase ?? new Map<string, { pr: number; fixed: number }>()).entries()].filter(([, c]) => c.pr + c.fixed > 0).map(([k]) => k)),
     [overlay],
   );
   // Opens on the requests the PR changed, like the tree opens on their paths.
@@ -1284,7 +1285,7 @@ export default function UnifiedView({
           .map((c) => {
           const on = c.caseId === active.caseId;
           const per = overlay?.perCase.get(c.caseId);
-          const imp = overlay ? (per?.pr ? "pr" : per?.shared ? "shared" : "clean") : null;
+          const imp = overlay ? (per?.pr ? "pr" : per?.fixed ? "fixed" : per?.shared ? "shared" : "clean") : null;
           const bad = MARK_ORDER.filter((m) => m !== "matched").reduce(
             (a, m) => a + (c.counts[m] ?? 0),
             0,
@@ -1296,13 +1297,15 @@ export default function UnifiedView({
               type="button"
               className={on ? "uvtab active" : "uvtab"}
               onClick={() => select(c.root)}
-              title={`${pathOf.get(c.caseId) ?? ""} ${c.caseId}${imp ? ` · ${imp === "pr" ? "changed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : ""}`.trim()}
+              title={`${pathOf.get(c.caseId) ?? ""} ${c.caseId}${imp ? ` · ${imp === "pr" ? "changed by this PR" : imp === "fixed" ? "fixed by this PR" : imp === "shared" ? "differs as on main" : "same as main"}` : ""}`.trim()}
             >
               <b>{imp && <span className={`imp-dot ${imp}`} />}<span className="uvtabname">{label}</span></b>
               <span className="hint">
                 {overlay
                   ? per?.pr
                     ? `${per.pr} PR change${per.pr === 1 ? "" : "s"} · ${c.rows} spans`
+                    : per?.fixed
+                    ? `${per.fixed} fixed by this PR · ${c.rows} spans`
                     : `${c.rows} spans`
                   : `${c.rows} spans${bad > 0 ? ` · ${bad} finding${bad === 1 ? "" : "s"}` : ""}`}
               </span>

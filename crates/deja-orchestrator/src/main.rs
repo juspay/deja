@@ -2297,11 +2297,7 @@ async fn v1_run_page(
                 .iter()
                 .map(|row| {
                     let mut body = serde_json::to_value(row).unwrap_or_default();
-                    if !matches!(row.state.as_str(), "completed" | "failed") {
-                        if let Ok(live) = runs::get(&st.root, &row.run_id) {
-                            body["live"] = live_json(&live);
-                        }
-                    }
+                    attach_live(&st.root, &row.run_id, &row.state, &mut body);
                     body
                 })
                 .collect();
@@ -2312,6 +2308,15 @@ async fn v1_run_page(
 }
 
 /// The worker's live file-store snapshot as the `live` sub-object.
+/// Add an unfinished run's live stage to its page row as `live`.
+fn attach_live(root: &HarnessRoot, run_id: &str, state: &str, body: &mut serde_json::Value) {
+    if !matches!(state, "completed" | "failed") {
+        if let Ok(live) = runs::get(root, run_id) {
+            body["live"] = live_json(&live);
+        }
+    }
+}
+
 fn live_json(live: &Run) -> serde_json::Value {
     serde_json::json!({
         "status": live.status,
@@ -6794,6 +6799,32 @@ mod tests {
         assert!(run_page_cursor(Some("garbage")).is_err());
         assert!(
             run_page_cursor(Some(r#"{"created_at":"2026-11-24T08:13:00Z","run_id":""}"#)).is_err()
+        );
+    }
+
+    #[test]
+    fn run_history_rows_carry_the_live_stage_only_while_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        deja_orchestrator::write_json(&state.root.run_path("run-live"), &pending_run("run-live"))
+            .unwrap();
+        let mut waiting = serde_json::json!({});
+        attach_live(&state.root, "run-live", "pending", &mut waiting);
+        assert!(
+            waiting["live"].is_object(),
+            "an unfinished row says where it is"
+        );
+        let mut done = serde_json::json!({});
+        attach_live(&state.root, "run-live", "completed", &mut done);
+        assert!(
+            done.get("live").is_none(),
+            "a finished row reads no live file"
+        );
+        let mut gone = serde_json::json!({});
+        attach_live(&state.root, "no-such-run", "pending", &mut gone);
+        assert!(
+            gone.get("live").is_none(),
+            "a missing live file adds nothing"
         );
     }
 

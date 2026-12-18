@@ -221,18 +221,25 @@ fn set_queued_stage(run: &mut Run, stage: &str, now_ms: u64) -> bool {
 async fn show_stage(live: &LiveRecords, run_id: &str, stage: &str) {
     let _guard = live.lock.lock().await;
     let path = live.root.run_path(run_id);
-    let mut run: Run = match crate::read_json(&path) {
-        Ok(run) => run,
-        Err(e) => {
-            eprintln!("scheduler: {run_id}: read live record: {e}");
-            return;
+    let (run_id, stage) = (run_id.to_owned(), stage.to_owned());
+    // File I/O off the async workers, so holding the lock never stalls the runtime.
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut run: Run = match crate::read_json(&path) {
+            Ok(run) => run,
+            // No live record (not yet written, or swept): nothing to show, and no line every pass.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("scheduler: {run_id}: read live record: {e}");
+                return;
+            }
+        };
+        if set_queued_stage(&mut run, &stage, crate::now_ms()) {
+            if let Err(e) = crate::write_json(&path, &run) {
+                eprintln!("scheduler: {run_id}: write live stage: {e}");
+            }
         }
-    };
-    if set_queued_stage(&mut run, stage, crate::now_ms()) {
-        if let Err(e) = crate::write_json(&path, &run) {
-            eprintln!("scheduler: {run_id}: write live stage: {e}");
-        }
-    }
+    })
+    .await;
 }
 
 /// Spawn the scheduler loop. Does nothing when `capacity == 0` (no scheduling —

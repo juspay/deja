@@ -459,7 +459,11 @@ impl UreqTransport {
         let tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).build();
+        // Every kube call is a short REST request (no watch, no follow), so one bound covers them all.
+        let agent = ureq::AgentBuilder::new()
+            .tls_config(Arc::new(tls))
+            .timeout(std::time::Duration::from_secs(30))
+            .build();
         Ok(Self {
             agent,
             api_base: cfg.api_base.clone(),

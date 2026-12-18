@@ -456,7 +456,11 @@ fn is_secret_key(key: &str) -> bool {
     .iter()
     .any(|p| k.contains(p))
         || k.ends_with("key")
-        || matches!(k.as_str(), "pwd" | "pass" | "auth")
+        || k.ends_with("keys")
+        // Short words only as a whole segment (`DB_PASS`, `x-auth`), so `bypass` stays readable.
+        || k
+            .split(['_', '-', '.'])
+            .any(|s| matches!(s, "pwd" | "pass" | "auth" | "passphrase"))
 }
 
 /// Ends a bare (unquoted) value: whitespace or a quote, nothing else. A secret
@@ -892,8 +896,10 @@ async fn reconcile_pass<T>(
     }
 }
 
-/// How many lines of a restarted container's previous log are read.
-const CRASH_LOG_TAIL_LINES: u32 = 50;
+/// How many lines of a restarted container's previous log are read. Enough that
+/// a `RUST_BACKTRACE=full` trace cannot push the `panicked at` line out; the
+/// request's `limitBytes` still bounds it.
+const CRASH_LOG_TAIL_LINES: u32 = 500;
 /// How long the previous-log read may take before the run is failed without it.
 /// The kube transport sets no timeout of its own.
 const CRASH_LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1544,6 +1550,13 @@ mod tests {
                 "DB_PASSWORD=ab,cd&ef)gh;ij}kl]mn tail",
                 "DB_PASSWORD=<redacted> tail",
             ),
+            // Short secret words as one segment of a longer key.
+            ("DB_PASS=fake-12", "DB_PASS=<redacted>"),
+            ("REDIS_PASS=fake-13", "REDIS_PASS=<redacted>"),
+            ("DB_PWD=fake-14", "DB_PWD=<redacted>"),
+            ("passphrase=fake-15", "passphrase=<redacted>"),
+            ("x-auth: fake-16", "x-auth: <redacted>"),
+            ("api_keys=fake-17", "api_keys=<redacted>"),
         ];
         for (input, want) in cases {
             assert_eq!(redact_secrets(input), want, "input: {input}");
@@ -1576,6 +1589,7 @@ mod tests {
             "ERROR router: missing field `master_enc_key` in [secrets]",
             "error: x == y, a => b, std::io::Error",
             "Error: connection refused (os error 111) — ünïcödé",
+            "bypass=true compass=north",
         ] {
             assert_eq!(redact_secrets(line), line);
         }

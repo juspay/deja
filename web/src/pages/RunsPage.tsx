@@ -83,10 +83,14 @@ export default function RunsPage() {
     return b && runParams(b)?.purpose === "baseline" ? b : undefined;
   };
   const folded = new Set(flat ? [] : rows.flatMap((r) => baselineOf(r)?.run_id ?? []));
+  // A baseline several runs name (a PR retry, a merge-queue run) folds under the first only.
+  const placed = new Set<string>();
   const items: { run: RunSummaryRow; sub: boolean }[] = rows.flatMap((r) => {
     if (folded.has(r.run_id)) return [];
     const b = flat ? undefined : baselineOf(r);
-    return b ? [{ run: r, sub: false }, { run: b, sub: true }] : [{ run: r, sub: false }];
+    if (!b || placed.has(b.run_id)) return [{ run: r, sub: false }];
+    placed.add(b.run_id);
+    return [{ run: r, sub: false }, { run: b, sub: true }];
   });
   const runsUrl = `/runs${params.size ? `?${params}` : ""}`;
 

@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, type RunSummaryRow } from "../lib/api";
 import RunsPage from "./RunsPage";
 import { RunListResult } from "../components/Result";
+import { resultOf } from "../lib/result";
 
 vi.mock("@tanstack/react-query", () => ({ useQuery: vi.fn(), keepPreviousData: vi.fn() }));
 vi.mock("../lib/systems", () => ({ useSystems: () => ({ all: [{ name: "example-system" }] }) }));
@@ -72,12 +73,28 @@ describe("run history navigation", () => {
     expect(flat).toContain("baseline reference");
   });
 
+  it("folds a baseline two runs name under the first only, so it is listed once", () => {
+    const baseline: RunSummaryRow = { ...row, run_id: "exact-baseline", params: { ...row.params, purpose: "baseline", delta_against: undefined } };
+    const retry: RunSummaryRow = { ...row, run_id: "retry-candidate" };
+    vi.mocked(useQuery).mockReturnValue({ data: { rows: [row, retry, baseline], next_cursor: null }, isLoading: false, isPlaceholderData: false } as never);
+    const html = render("/runs");
+    expect(html.match(/class="runrowwrap sub"/g)).toHaveLength(1);
+    expect(html.match(/href="\/r\/exact-baseline"/g)).toHaveLength(1);
+  });
+
   it("says queued, not running, for a run waiting for a slot, with its live stage", () => {
-    const waiting: RunSummaryRow = { ...row, state: "queued", verdict: null, delta_verdict: null, scorecard_digest: null, live: { status: "queued", stage: "queued at position 3 (8 of 8 running)", step: 0, steps_total: 0, stage_updated_ms: 0, failure_reason: null, candidate_image: null } };
+    const waiting: RunSummaryRow = { ...row, state: "pending", verdict: null, delta_verdict: null, scorecard_digest: null, live: { status: "queued", stage: "queued at position 3 (8 of 8 running)", step: 0, steps_total: 0, stage_updated_ms: 0, failure_reason: null, candidate_image: null } };
     vi.mocked(useQuery).mockReturnValue({ data: { rows: [waiting], next_cursor: null }, isLoading: false, isPlaceholderData: false } as never);
     const html = render("/runs");
     expect(html).toContain(">queued<");
     expect(html).toContain("queued at position 3 (8 of 8 running)");
+  });
+
+  it("says running once a pending run has left the queue, and queued before it has a stage", () => {
+    const live = { status: "running", stage: "pulling image", step: 1, steps_total: 5, stage_updated_ms: 0, failure_reason: null, candidate_image: null };
+    expect(resultOf({ ...row, state: "pending", scorecard_digest: null, live }).label).toBe("running");
+    expect(resultOf({ ...row, state: "pending", scorecard_digest: null, live: undefined }).label).toBe("queued");
+    expect(resultOf({ ...row, state: "running", scorecard_digest: null, live: undefined }).label).toBe("running");
   });
 
   it("encodes filters and opaque cursor without changing their meaning", async () => {

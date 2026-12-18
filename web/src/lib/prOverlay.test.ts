@@ -31,7 +31,7 @@ describe("the pull request's delta over the call tree", () => {
     const o = overlayOf(delta([call("r1", "HTTP request>webhook>crypto>encrypt", "introduced")]), cases);
     expect(o.at.get(encrypt.key)?.mark).toBe("pr");
     expect([...o.onPath].sort()).toEqual([root.key, webhook.key, crypto.key, encrypt.key].sort());
-    expect(o.perCase.get("r1")).toEqual({ pr: 1, shared: 0 });
+    expect(o.perCase.get("r1")).toEqual({ pr: 1, fixed: 0, shared: 0 });
   });
 
   it("climbs to the nearest span the tree has, and counts a row with no request tree instead of dropping it", () => {
@@ -52,6 +52,12 @@ describe("the pull request's delta over the call tree", () => {
     expect(o.at.get(other.key)?.mark).toBe("shared");
     expect(o.onPath.has(other.key)).toBe(false);
     expect(o.at.get(encrypt.key)?.mark).toBe("pr");
+  });
+
+  it("counts a request the PR fixed, so it is not taken for one the PR left alone", () => {
+    const o = overlayOf(delta([call("r1", "HTTP request>webhook>crypto>encrypt", "resolved", { hash: "m" }, "tape")]), cases);
+    expect(o.at.get(encrypt.key)?.mark).toBe("fixed");
+    expect(o.perCase.get("r1")).toEqual({ pr: 0, fixed: 1, shared: 0 });
   });
 
   it("shows only the path to the PR's changes, but never hides the selected node", () => {
