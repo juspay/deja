@@ -55,10 +55,18 @@ function RetryButton({ run }: { run: RunRow }) {
       rel="noreferrer"
       title={`Copies ${RETRY_COMMAND} and opens the pull request: post it as a comment there to run the replay again on the current head`}
       onClick={() => {
-        void navigator.clipboard?.writeText(RETRY_COMMAND).then(() => setCopied(true), () => undefined);
+        void navigator.clipboard?.writeText(RETRY_COMMAND).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 4000);
+        }, () => undefined);
       }}
     >
-      {copied ? `${RETRY_COMMAND} copied — comment it on the PR` : `retry (${RETRY_COMMAND})`}
+      <svg className="btn-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89" />
+        <path d="M13.5 2.5v3.2h-3.2" />
+      </svg>
+      {copied ? <>copied <code>{RETRY_COMMAND}</code> · paste it on the PR</> : "re-run"}
+      <span className="btn-ext" aria-hidden="true">↗</span>
     </a>
   );
 }
