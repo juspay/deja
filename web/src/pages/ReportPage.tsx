@@ -8,7 +8,7 @@ import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
-import UnifiedView from "../components/UnifiedView";
+import UnifiedView, { revealExecution } from "../components/UnifiedView";
 import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
@@ -793,7 +793,7 @@ export default function ReportPage() {
         },
         { replace: true },
       );
-      document.getElementById("execution")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      revealExecution(true);
     },
     [setParams],
   );

@@ -17,7 +17,7 @@ import { candidateRef } from "../lib/result";
 import { useDebug, withDebug } from "../lib/debug";
 import { comparedDiffs, pollPending, readState, sealLine } from "../lib/deltaPanel";
 import { AcknowledgeLine } from "./Acknowledgements";
-import { callAtAddress, callEvidenceHref, shapeKey } from "../lib/acknowledge";
+import { callAtAddress, callEvidenceHref, effectiveOf, shapeKey } from "../lib/acknowledge";
 import { callComparisonText, deltaRequestCounts, deltaReviewCounts, joinDeltaResponses, responseKey, SAME_AS_RECORDING, type DeltaOutcome as Outcome, type DeltaRequest as Req, type FieldSide } from "../lib/comparison";
 
 /**
@@ -172,10 +172,14 @@ export function Headline({ d, children }: { d: Delta; children?: React.ReactNode
   const { recVsMain, mainVsPr } = deltaRequestCounts(d);
   const review = deltaReviewCounts(d);
   const inconclusive = total === 0 || d.sides.m.tape_verdict?.inconclusive || d.sides.y.tape_verdict?.inconclusive;
-  const tone = inconclusive ? "neutral" : v.pass ? "good" : "bad";
-  const chip = inconclusive ? "comparison inconclusive" : v.pass ? "no new blocking difference" : "review required";
+  // Acknowledging every blocking shape accepts the delta, so the chip must say so rather than "review required".
+  const acked = !v.pass && effectiveOf(d) === "acknowledged";
+  const tone = inconclusive ? "neutral" : v.pass || acked ? "good" : "bad";
+  const chip = inconclusive ? "comparison inconclusive" : v.pass ? "no new blocking difference" : acked ? "all acknowledged" : "review required";
   const head = inconclusive
     ? "The available evidence does not support a PR impact verdict."
+    : acked
+    ? `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations, and every blocking change is acknowledged.`
     : v.pass
     ? `The delta attributes no new blocking difference to this PR.${recVsMain > 0 ? ` Main has findings relative to the recording on ${recVsMain} request${recVsMain === 1 ? "" : "s"}.` : ""}`
     : `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations.`;
@@ -504,9 +508,9 @@ export function sharedParent(rows: DeltaRow[]): { label: string; full: string } 
   const paths = rows.map((r) => (r.address.kind === "call" ? r.address.span_path.split(">").slice(0, -1) : null));
   if (paths.length < 2 || paths.some((p) => !p)) return null;
   const all = paths as string[][];
-  const name = [...all[0]].reverse().find((span) => all.every((p) => p.indexOf(span) >= 2));
+  const name = [...all[0]].reverse().find((span) => all.every((p) => p.lastIndexOf(span) >= 2));
   if (!name) return null;
-  const via = [...new Set(all.map((p) => p.slice(0, p.indexOf(name) + 1).join(" › ")))];
+  const via = [...new Set(all.map((p) => p.slice(0, p.lastIndexOf(name) + 1).join(" › ")))];
   return { label: name, full: via.join("\n") };
 }
 
@@ -568,7 +572,7 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
   return <>
     <Fold
       title="Boundary changes introduced by this PR"
-      count={specific.length ? `${shapes.length} shape${shapes.length === 1 ? "" : "s"} (${blockingShapes} blocking) · ${specific.length} observations in ${requests} request${requests === 1 ? "" : "s"}` : "none"}
+      count={specific.length ? `${shapes.length} boundary shape${shapes.length === 1 ? "" : "s"} (${blockingShapes} blocking) · ${specific.length} observations in ${requests} request${requests === 1 ? "" : "s"}` : "none"}
       open={specific.length > 0}
     >
       {parent && (
@@ -591,7 +595,7 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
                     <code>{first.boundary} · {first.operation}</code>
                     <span className="hint">{where} · {lane ? `${lane.connector} · ${lane.flow}` : "no connector call"}</span>
                   </span>
-                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{FAMILY_LABEL[shape.family] ?? shape.family}</span></span>
+                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{shape.blocking ? "blocking" : "informational"} · {FAMILY_LABEL[shape.family] ?? shape.family}</span></span>
                   <span className="n">{n} request{n === 1 ? "" : "s"}</span>
                 </summary>
                 {table(shape.rows, true)}
@@ -602,8 +606,8 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
       ) : <p className="hint">No introduced or changed boundary observations were published.</p>}
       <p className="hint">Database, configuration, key management and network calls use the same comparison. A shape is one call at one place; its requests can reflect one change, and their order alone does not prove causality.</p>
     </Fold>
-    {shared.length > 0 && <Fold title="Shared with main, not from this PR" count={`${shared.length} boundary observations shared with baseline or restored to the recording`}>
-      <p className="hint">Shared differences are not attributed to this PR. They still matter when assessing recording fidelity.</p>
+    {shared.length > 0 && <Fold title="Shared with main, or restored by this PR" count={`${shared.length} boundary observations shared with baseline or restored to the recording`}>
+      <p className="hint">Shared differences are not attributed to this PR; restored ones are where this PR is back on the recording. Both still matter when assessing recording fidelity.</p>
       {table(shared)}
     </Fold>}
   </>;

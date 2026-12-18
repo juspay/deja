@@ -868,6 +868,14 @@ function RowChange({ n }: { n: SpineNode }) {
 
 /* ------------------------------------------------------------------- view  */
 
+/** Open the call-graph fold and scroll to it. The fold's `open` is only its
+ *  initial state; a reader who collapsed it would otherwise land on a closed box. */
+export function revealExecution(smooth = false) {
+  const el = document.getElementById("execution");
+  if (el instanceof HTMLDetailsElement) el.open = true;
+  el?.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+}
+
 export default function UnifiedView({
   runId,
   scorecard,
@@ -958,9 +966,7 @@ export default function UnifiedView({
       : undefined) ?? active?.root;
 
   React.useEffect(() => {
-    if (wantNode != null && selectedNode) {
-      document.getElementById("execution")?.scrollIntoView({ block: "start" });
-    }
+    if (wantNode != null && selectedNode) revealExecution();
   }, [wantNode, wantSide, selectedNode?.key]);
 
   // A deep link must be able to see what it addressed: opening one expands its
