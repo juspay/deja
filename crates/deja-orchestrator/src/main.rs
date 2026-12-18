@@ -73,6 +73,8 @@ struct AppState {
     /// RunEvent read-modify-writes, preventing either snapshot from overwriting
     /// the other's changes. Store-only events do not need the file lock.
     repoints: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes re-runs, so two presses on one failed run start it once.
+    reruns: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Which executor drives runs, resolved ONCE at startup. K8s carries the
@@ -271,6 +273,7 @@ async fn main() {
         restates: Arc::default(),
         cd,
         repoints: Arc::default(),
+        reruns: Arc::default(),
     };
 
     // Restart-durable reconciler (#34 V3/V7). The per-launch watcher in
@@ -344,6 +347,10 @@ fn app_router(state: AppState) -> Router {
     let gated = middleware::from_fn_with_state(state.clone(), require_session);
     let propose_acknowledgements = post(v1_propose_acknowledgements).route_layer(gated.clone());
     let confirm_acknowledgement = post(v1_confirm_acknowledgement).route_layer(gated.clone());
+    // A re-run starts work on the shared cluster in someone's name: a signed-in
+    // person when sign-in is on, like acknowledging. It grants nothing creating
+    // a run does not, so no role.
+    let rerun_run = post(v1_rerun_run).route_layer(gated.clone());
     let withdraw_acknowledgement = delete(v1_withdraw_acknowledgement).route_layer(gated);
     // Push-back ingest: an out-of-process lifecycle runner (the k8s Job) reports
     // RunEvents here and authenticates with the service token (require_service_auth).
@@ -412,6 +419,7 @@ fn app_router(state: AppState) -> Router {
         .route("/runs/{run_id}/events", ingest_run_event)
         .route("/runs/{run_id}/kill", kill_run_route)
         .route("/runs/{run_id}/baseline", repoint_baseline)
+        .route("/runs/{run_id}/rerun", rerun_run)
         .route("/runs/{run_id}", get(v1_get_run))
         .route("/runs/{run_id}/stages", get(v1_run_stages))
         .route("/runs/{run_id}/logs", get(v1_run_logs))
@@ -1059,12 +1067,11 @@ async fn v1_create_run(
             "boundary_policy is selected by the maintainer, not the caller",
         );
     }
-    // Queued Kubernetes runs are discovered only through the Deja run-store
-    // row. Unlike Compose, they cannot start file-only without stranding a
-    // suspended Job that the capacity scheduler cannot see.
-    let queued_k8s = matches!(&*st.executor, ExecutorSelection::K8s(k) if k.scheduler_capacity > 0);
-    if queued_k8s && st.store.is_none() {
-        return error_resp(503, "Kubernetes queue needs Deja DB; retry after recovery");
+    if spec.rerun_of.is_some() {
+        return error_resp(
+            400,
+            "rerun_of is set by POST /runs/{id}/rerun, not the caller",
+        );
     }
     if spec.mode == deja_orchestrator::RunMode::Replay && st.noise_store_configured {
         let active = if let Some(store) = &st.store {
@@ -1112,12 +1119,43 @@ async fn v1_create_run(
             }
         }
     }
+    match admit_run(&st, spec, expectation, &actor).await {
+        Ok(run) => json_ok(
+            serde_json::to_value(&runs::CreateRunResponse {
+                run_id: run.run_id,
+                status: run.status,
+            })
+            .unwrap_or_default(),
+        ),
+        Err(resp) => resp,
+    }
+}
+
+/// Admit a run whose request is settled — the boundary policy chosen, the
+/// caller's input checked — and start it: persist it, record it, and hand it to
+/// the executor. The half of creating a run that a re-run shares.
+async fn admit_run(
+    st: &AppState,
+    mut spec: deja_orchestrator::RunSpec,
+    expectation: Option<String>,
+    actor: &str,
+) -> Result<Run, Response> {
+    // Queued Kubernetes runs are discovered only through the Deja run-store
+    // row. Unlike Compose, they cannot start file-only without stranding a
+    // suspended Job that the capacity scheduler cannot see.
+    let queued_k8s = matches!(&*st.executor, ExecutorSelection::K8s(k) if k.scheduler_capacity > 0);
+    if queued_k8s && st.store.is_none() {
+        return Err(error_resp(
+            503,
+            "Kubernetes queue needs Deja DB; retry after recovery",
+        ));
+    }
     if let Err(e) = admit_github(&mut spec) {
-        return error_resp(400, &format!("github: {e}"));
+        return Err(error_resp(400, &format!("github: {e}")));
     }
     let run = match runs::persist_new(&st.root, spec) {
         Ok(run) => run,
-        Err(e) => return error_resp(500, &format!("create run: {e}")),
+        Err(e) => return Err(error_resp(500, &format!("create run: {e}"))),
     };
     let reject_unregistered_queue = |error: &str| {
         if let Err(cleanup) = remove_unadmitted_run(&st.root, &run.run_id) {
@@ -1147,13 +1185,13 @@ async fn v1_create_run(
                     &candidate,
                     &params,
                     expectation.as_deref(),
-                    &actor,
+                    actor,
                     &serde_json::json!({ "spec": run.spec, "expectation": expectation }),
                 )
                 .await
             {
                 if queued_k8s {
-                    return reject_unregistered_queue(&e.to_string());
+                    return Err(reject_unregistered_queue(&e.to_string()));
                 }
                 eprintln!(
                     "deja-orchestrator: create run store transaction failed for {}: {e}; \
@@ -1173,18 +1211,18 @@ async fn v1_create_run(
                     &candidate,
                     &params,
                     expectation.as_deref(),
-                    &actor,
+                    actor,
                 )
                 .await
             {
                 if queued_k8s {
-                    return reject_unregistered_queue(&e.to_string());
+                    return Err(reject_unregistered_queue(&e.to_string()));
                 }
                 eprintln!("deja-orchestrator: store insert_run failed: {e}");
             }
             let _ = store
                 .audit(
-                    &actor,
+                    actor,
                     "run.create",
                     "run",
                     &run.run_id,
@@ -1224,13 +1262,7 @@ async fn v1_create_run(
             k.cfg.clone(),
         ),
     }
-    json_ok(
-        serde_json::to_value(&runs::CreateRunResponse {
-            run_id: run.run_id,
-            status: run.status,
-        })
-        .unwrap_or_default(),
-    )
+    Ok(run)
 }
 
 /// `POST /api/v1/runs/{run_id}/kill` — stop a run and reclaim its pod.
@@ -2434,6 +2466,215 @@ async fn v1_repoint_baseline(
     }))
 }
 
+/// How many re-runs of one run are looked at: enough to find a live one.
+const RERUN_LOOKUP: i64 = 5;
+
+/// What a re-run of a failed run would repeat, or why it would not, and the
+/// re-runs it already has. One reading for the report (`GET /runs/{id}`) and
+/// the action (`POST /runs/{id}/rerun`), so the button and the endpoint agree.
+struct RerunView {
+    plan: Result<runs::RerunPlan, String>,
+    reruns: Vec<deja_store::RunOutcome>,
+}
+
+impl RerunView {
+    /// The plan, unless a re-run is already under way or has completed: a
+    /// second press starts nothing, it points at the first.
+    fn plan(&self) -> Result<&runs::RerunPlan, String> {
+        if let Some(live) = self.reruns.iter().find(|r| r.state != "failed") {
+            return Err(format!("already re-run as {}", live.run_id));
+        }
+        self.plan.as_ref().map_err(String::clone)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let plan = self.plan();
+        serde_json::json!({
+            "eligible": plan.is_ok(),
+            "why": match &plan { Ok(p) => p.cause.to_owned(), Err(why) => why.clone() },
+            "baseline": plan.as_ref().ok().and_then(|p| p.baseline.clone()),
+            "candidate": plan.as_ref().ok().and_then(|p| p.candidate.clone()),
+            "reruns": self.reruns.iter()
+                .map(|r| serde_json::json!({ "run_id": r.run_id, "state": r.state }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn rerun_side(run: &deja_store::RunOutcome) -> runs::RerunSide {
+    runs::RerunSide {
+        run_id: run.run_id.clone(),
+        failed: run.state == "failed",
+        live: !matches!(run.state.as_str(), "completed" | "failed"),
+        class: runs::failure_class(run.failure_message()),
+    }
+}
+
+async fn rerun_view(
+    store: &Store,
+    row: &deja_store::RunRow,
+    params: &deja_orchestrator::RunParams,
+) -> Result<RerunView, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let reruns = store
+        .runs_naming("rerun_of", &row.run_id, RERUN_LOOKUP)
+        .await
+        .map_err(|e| err(&e))?;
+    let this = deja_store::RunOutcome {
+        run_id: row.run_id.clone(),
+        state: row.state.clone(),
+        failure: row.failure.clone(),
+    };
+    // The other run of a pull request's pair: a candidate names its baseline;
+    // a baseline is named by its candidate.
+    let is_baseline = params.purpose.as_deref() == Some("baseline");
+    let partner = if is_baseline {
+        let mut candidates = store
+            .runs_naming("delta_against", &row.run_id, 2)
+            .await
+            .map_err(|e| err(&e))?;
+        if candidates.len() > 1 {
+            let plan = Err(
+                "more than one run is measured against this baseline; re-run from \
+                            one of their reports"
+                    .to_owned(),
+            );
+            return Ok(RerunView { plan, reruns });
+        }
+        candidates.pop()
+    } else {
+        match &params.delta_against {
+            Some(baseline) => store.run_outcome(baseline).await.map_err(|e| err(&e))?,
+            None => None,
+        }
+    };
+    let plan = runs::rerun_plan(
+        &rerun_side(&this),
+        is_baseline,
+        partner.as_ref().map(rerun_side).as_ref(),
+    );
+    Ok(RerunView { plan, reruns })
+}
+
+/// A run's stored row and request, or the response saying why there is none.
+async fn stored_request(
+    store: &Store,
+    id: &str,
+) -> Result<(deja_store::RunRow, deja_orchestrator::RunParams), Response> {
+    let row = match store.get_run(id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(error_resp(404, &format!("run {id} not found"))),
+        Err(e) => return Err(error_resp(500, &format!("get run {id}: {e}"))),
+    };
+    match deja_orchestrator::RunParams::from_stored(&row.params) {
+        Some(mut params) => {
+            // The expectation has its own column too; a request without it in
+            // `params` still asked for it.
+            if params.expectation.is_none() {
+                params.expectation = row.expectation.clone();
+            }
+            Ok((row, params))
+        }
+        None => Err(error_resp(
+            409,
+            &format!("run {id} predates recorded requests; there is nothing to repeat"),
+        )),
+    }
+}
+
+/// `POST /api/v1/runs/{run_id}/rerun` — repeat a run that infrastructure
+/// failed, with its own parameters: the same candidate, recording, scope,
+/// system and pinned boundary policy. Not `/replay`, which replays a pull
+/// request's current head on the newest recording.
+///
+/// Only failures the platform caused are repeated (`runs::failure_class`).
+/// A pull request's pair is repeated together when its baseline failed too —
+/// which is how infrastructure fails them — and the new candidate is measured
+/// against the new baseline. The pull request's GitHub check is the
+/// pipeline's: `/acknowledged` on the pull request re-states it from the
+/// newest run of its head, which a re-run of that head is.
+async fn v1_rerun_run(
+    State(st): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
+    run_id: RunId,
+) -> Response {
+    let store = match require_store(&st) {
+        Ok(store) => store,
+        Err(resp) => return resp,
+    };
+    let _one_at_a_time = st.reruns.lock().await;
+    let (row, params) = match stored_request(&store, &run_id).await {
+        Ok(found) => found,
+        Err(resp) => return resp,
+    };
+    let view = match rerun_view(&store, &row, &params).await {
+        Ok(view) => view,
+        Err(e) => return error_resp(500, &format!("read the run's pair: {e}")),
+    };
+    let plan = match view.plan() {
+        Ok(plan) => plan.clone(),
+        Err(why) => return error_resp(409, &why),
+    };
+    let request = |id: &str| {
+        let (store, params, own) = (store.clone(), params.clone(), id == run_id.as_str());
+        let id = id.to_owned();
+        async move {
+            if own {
+                Ok(params)
+            } else {
+                stored_request(&store, &id).await.map(|(_, params)| params)
+            }
+        }
+    };
+    // Every request is read and checked before any run starts, so a pair is
+    // never left half re-run by a request that would be refused.
+    let mut requests = Vec::new();
+    for old in plan.baseline.iter().chain(plan.candidate.iter()) {
+        let params = match request(old).await {
+            Ok(params) => params,
+            Err(resp) => return resp,
+        };
+        let spec = params.rerun_spec(old);
+        if let Err(e) = admit_github(&mut spec.clone()) {
+            return error_resp(
+                409,
+                &format!("run {old} names a pull request that would be refused: {e}"),
+            );
+        }
+        requests.push((old.clone(), spec, params.expectation));
+    }
+    let mut created: Vec<(String, String)> = Vec::new();
+    for (old, mut spec, expectation) in requests {
+        // The candidate is measured against the baseline re-run with it.
+        if plan.baseline.is_some() && plan.candidate.as_ref() == Some(&old) {
+            spec.delta_against = created.first().map(|(new, _)| new.clone());
+        }
+        match admit_run(&st, spec, expectation, &actor.0).await {
+            Ok(run) => created.push((run.run_id, old)),
+            Err(resp) => {
+                if !created.is_empty() {
+                    eprintln!(
+                        "deja-orchestrator: re-run of {}: {:?} started, but {old} could not be",
+                        run_id.as_str(),
+                        created
+                    );
+                }
+                return resp;
+            }
+        }
+    }
+    let own = created
+        .iter()
+        .find(|(_, of)| of.as_str() == run_id.as_str())
+        .map(|(new, _)| new.clone());
+    json_ok(serde_json::json!({
+        "run_id": own,
+        "runs": created.iter()
+            .map(|(new, of)| serde_json::json!({ "run_id": new, "rerun_of": of }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
 /// `GET /api/v1/runs/{id}` — store row + live file-store snapshot merged: the
 /// row carries dashboard fields (verdict, expectation, candidate sha, actor),
 /// the snapshot carries the worker's live stage/step (file store is the
@@ -2455,6 +2696,22 @@ async fn v1_get_run(State(st): State<AppState>, id: RunId) -> Response {
         None => None,
     };
     let live = runs::get(&st.root, &id).ok();
+    // A failed run says whether it can be re-run, and links the re-runs it has.
+    let rerun = match (&st.store, &row) {
+        (Some(store), Some(row)) if row.state == "failed" => {
+            match deja_orchestrator::RunParams::from_stored(&row.params) {
+                Some(params) => match rerun_view(store, row, &params).await {
+                    Ok(view) => Some(view.to_json()),
+                    Err(e) => {
+                        eprintln!("deja-orchestrator: re-run of {}: {e}", id.as_str());
+                        None
+                    }
+                },
+                None => None,
+            }
+        }
+        _ => None,
+    };
     let mut body = match (row, &live) {
         (Some(row), _) => serde_json::to_value(&row).unwrap_or_default(),
         (None, Some(live)) => serde_json::json!({
@@ -2466,6 +2723,9 @@ async fn v1_get_run(State(st): State<AppState>, id: RunId) -> Response {
     };
     if let Some(live) = &live {
         body["live"] = live_json(live);
+    }
+    if let Some(rerun) = rerun {
+        body["rerun"] = rerun;
     }
     json_ok(body)
 }
@@ -7597,6 +7857,7 @@ mod tests {
             restates: Arc::default(),
             cd: None,
             repoints: Arc::default(),
+            reruns: Arc::default(),
         }
     }
 
@@ -7666,6 +7927,129 @@ mod tests {
             StatusCode::OK,
             "file-only run remains readable"
         );
+    }
+
+    /// The re-run of a pair that infrastructure failed, admitted for real:
+    /// both runs again, from their own stored requests, the candidate measured
+    /// against the new baseline. The Job API is a closed port, so the queued
+    /// Jobs are never created; what is checked is what was admitted.
+    #[tokio::test]
+    async fn a_rerun_admits_the_pair_again_with_its_own_requests() {
+        let Ok(db_url) = std::env::var("DEJA_TEST_DB_URL") else {
+            eprintln!("skipped: DEJA_TEST_DB_URL is not set");
+            return;
+        };
+        let incluster = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let sa = tempfile::tempdir().unwrap();
+            std::fs::write(sa.path().join("ca.crt"), "ca").unwrap();
+            std::fs::write(sa.path().join("namespace"), "ns\n").unwrap();
+            std::fs::write(sa.path().join("token"), "tok").unwrap();
+            std::env::set_var("KUBERNETES_SERVICE_HOST", "127.0.0.1");
+            std::env::set_var("KUBERNETES_SERVICE_PORT", "1");
+            let incluster = InClusterConfig::from_env_at(sa.path()).unwrap();
+            std::env::remove_var("KUBERNETES_SERVICE_HOST");
+            std::env::remove_var("KUBERNETES_SERVICE_PORT");
+            incluster
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = test_state(dir.path());
+        st.executor = Arc::new(ExecutorSelection::K8s(Box::new(K8sExecutor {
+            incluster,
+            cfg: K8sExecutorConfig::from_env(),
+            scheduler_capacity: 1,
+        })));
+        let store = Arc::new(Store::connect(&db_url).await.expect("test Postgres"));
+        st.store = Some(store.clone());
+
+        let (base, cand) = (
+            deja_orchestrator::new_id("base"),
+            deja_orchestrator::new_id("cand"),
+        );
+        let image = serde_json::json!({"kind":"prebuilt_image","image":"local/x:1"});
+        let orphan = serde_json::json!({"message":"no Job found for run (state 'pending') after grace period"});
+        for (id, extra) in [
+            (
+                &base,
+                serde_json::json!({"purpose":"baseline","label":"main"}),
+            ),
+            (
+                &cand,
+                serde_json::json!({
+                    "delta_against": base,
+                    "github": {"repo":"o/r","pr_number":7,"head_sha":"abcdef1234","change_id":"c1"}
+                }),
+            ),
+        ] {
+            let mut params = serde_json::json!({
+                "mode":"replay", "candidate_spec":image,
+                // As a stored group run reads once its recording resolved.
+                "recording_group":"abc1234-1217", "recording_id":"abc1234-1217",
+                "correlation_filter":["c-1","c-2"]
+            });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            store
+                .insert_run(id, "replay", None, &image, &params, Some("pass"), "jenkins")
+                .await
+                .unwrap();
+            store
+                .update_run_state(id, "failed", Some(&orphan))
+                .await
+                .unwrap();
+        }
+
+        let response = app_router(st.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/runs/{cand}/rerun"))
+                    .header("x-deja-actor", "asha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{body}");
+        assert_eq!(runs[0]["rerun_of"], base.as_str(), "the baseline first");
+        assert_eq!(
+            body["run_id"], runs[1]["run_id"],
+            "the pressed run's re-run"
+        );
+        let new_base = runs[0]["run_id"].as_str().unwrap();
+        let new_cand = runs[1]["run_id"].as_str().unwrap();
+
+        let params_of = |id: &str| {
+            let store = store.clone();
+            let id = id.to_owned();
+            async move { store.get_run(&id).await.unwrap().expect("admitted").params }
+        };
+        let b = params_of(new_base).await;
+        assert_eq!(b["purpose"], "baseline");
+        assert_eq!(b["rerun_of"], base.as_str());
+        assert_eq!(b["expectation"], "pass");
+        let c = params_of(new_cand).await;
+        assert_eq!(c["rerun_of"], cand.as_str());
+        assert_eq!(
+            c["delta_against"], new_base,
+            "measured against the new baseline"
+        );
+        assert_eq!(c["recording_group"], "abc1234-1217");
+        assert!(c.get("recording_id").is_none_or(|v| v.is_null()), "{c}");
+        assert_eq!(c["correlation_filter"], serde_json::json!(["c-1", "c-2"]));
+        assert_eq!(c["github"]["pr_number"], 7);
+        assert_eq!(c["candidate_spec"], image);
+        let row = store.get_run(new_cand).await.unwrap().unwrap();
+        assert_eq!(row.created_by, "asha");
     }
 
     #[tokio::test]
@@ -7739,6 +8123,7 @@ mod tests {
             spec: deja_orchestrator::RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,
@@ -9338,6 +9723,7 @@ mod sign_in {
             restates: Arc::default(),
             cd: None,
             repoints: Arc::default(),
+            reruns: Arc::default(),
         }
     }
 
@@ -9456,6 +9842,167 @@ mod sign_in {
             StatusCode::SERVICE_UNAVAILABLE,
             "the signed-in maintainer reached the handler, whose test store is absent"
         );
+    }
+
+    /// A re-run is gated like acknowledging: with sign-in on, a typed name is
+    /// not enough, and a signed-in person of any role gets through.
+    #[tokio::test]
+    async fn a_rerun_needs_a_signed_in_person_when_sign_in_is_on() {
+        let (auth, signer) = enabled(&["ravi@juspay.in"]);
+        let app = app_router(state(auth, Some("pipeline-token")));
+        let path = "/api/v1/runs/rp-sbx-abc/rerun";
+        let (typed, _) = call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("x-deja-actor", "asha@juspay.in")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(typed, StatusCode::UNAUTHORIZED);
+        let (signed_in, _) = call(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::COOKIE, session_cookie(&signer, "asha@juspay.in"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            signed_in,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a signed-in non-maintainer reached the handler, whose test store is absent"
+        );
+    }
+
+    /// The report and the action read one decision, from the store: a pair
+    /// that infrastructure failed is offered as a pair; a runner OOMKill is
+    /// not offered and the endpoint refuses it; a run already re-run is not
+    /// offered again.
+    #[tokio::test]
+    async fn a_failed_run_says_whether_and_what_it_would_rerun() {
+        let Ok(db_url) = std::env::var("DEJA_TEST_DB_URL") else {
+            eprintln!("skipped: DEJA_TEST_DB_URL is not set");
+            return;
+        };
+        let (auth, signer) = enabled(&["ravi@juspay.in"]);
+        let mut st = state(auth, None);
+        let store = Arc::new(Store::connect(&db_url).await.expect("test Postgres"));
+        st.store = Some(store.clone());
+        let run = |prefix: &str| deja_orchestrator::new_id(prefix);
+        let insert = |id: String, extra: serde_json::Value, state: &'static str, why: String| {
+            let store = store.clone();
+            async move {
+                let candidate = serde_json::json!({"kind":"prebuilt_image","image":"local/x:1"});
+                let mut params = serde_json::json!({
+                    "mode":"replay", "candidate_spec":candidate, "recording_group":"abc1234-1217"
+                });
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                store
+                    .insert_run(&id, "replay", None, &candidate, &params, None, "test")
+                    .await
+                    .unwrap();
+                let failure = serde_json::json!({ "message": why });
+                store
+                    .update_run_state(&id, state, (state == "failed").then_some(&failure))
+                    .await
+                    .unwrap();
+            }
+        };
+        let orphan = "no Job found for run (state 'pending') after grace period".to_owned();
+        let (base, cand) = (run("base"), run("cand"));
+        insert(
+            base.clone(),
+            serde_json::json!({"purpose":"baseline"}),
+            "failed",
+            orphan.clone(),
+        )
+        .await;
+        insert(
+            cand.clone(),
+            serde_json::json!({"delta_against":base}),
+            "failed",
+            orphan.clone(),
+        )
+        .await;
+        let (base2, oom) = (run("base"), run("oom"));
+        insert(
+            base2.clone(),
+            serde_json::json!({"purpose":"baseline"}),
+            "completed",
+            String::new(),
+        )
+        .await;
+        let oom_why = "job failed — runner: terminated reason=OOMKilled exitCode=137".to_owned();
+        insert(
+            oom.clone(),
+            serde_json::json!({"delta_against":base2}),
+            "failed",
+            oom_why,
+        )
+        .await;
+
+        let app = app_router(st.clone());
+        let get = |id: &str| {
+            Request::builder()
+                .uri(format!("/api/v1/runs/{id}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let rerun_of = |body: &str| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["rerun"].clone()
+        };
+
+        let (status, body) = call(app.clone(), get(&cand)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let offer = rerun_of(&body);
+        assert_eq!(offer["eligible"], true, "{offer}");
+        assert_eq!(
+            offer["baseline"],
+            base.as_str(),
+            "the failed baseline comes too"
+        );
+        assert_eq!(offer["candidate"], cand.as_str());
+
+        let (_, body) = call(app.clone(), get(&oom)).await;
+        assert_eq!(rerun_of(&body)["eligible"], false, "{body}");
+        let (status, body) = call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{oom}/rerun"))
+                .header(header::COOKIE, session_cookie(&signer, "asha@juspay.in"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(store
+            .runs_naming("rerun_of", &oom, 5)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let earlier = run("rerun");
+        insert(
+            earlier.clone(),
+            serde_json::json!({"rerun_of":cand}),
+            "running",
+            String::new(),
+        )
+        .await;
+        let (_, body) = call(app, get(&cand)).await;
+        let offer = rerun_of(&body);
+        assert_eq!(offer["eligible"], false, "{offer}");
+        assert!(offer["why"].as_str().unwrap().contains(&earlier), "{offer}");
+        assert_eq!(offer["reruns"][0]["run_id"], earlier.as_str());
     }
 
     #[tokio::test]

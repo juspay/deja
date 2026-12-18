@@ -132,6 +132,7 @@ fn write_run(root: &HarnessRoot, run_id: &str, recording_id: &str, filter: Optio
         spec: RunSpec {
             label: None,
             github: None,
+            rerun_of: None,
             delta_against: None,
             boundary_policy: None,
             purpose: None,

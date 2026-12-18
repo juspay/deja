@@ -7,6 +7,7 @@ import { useDebug, withDebug } from "../lib/debug";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
+import { RerunRun } from "../components/RerunRun";
 import UnifiedView from "../components/UnifiedView";
 import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
@@ -53,6 +54,7 @@ function RunHeader({ run }: { run: RunRow }) {
   const scopeSource = scored ? "as scored" : "as requested";
   const wholeSession = !scope && params !== null;
   const dur = took(run);
+  const debug = useDebug();
   return (
     <div className="rhead">
       <div className="rhead-top">
@@ -62,6 +64,9 @@ function RunHeader({ run }: { run: RunRow }) {
         {/* Renders itself only while the run is still running, and stays to
             report what the kill removed once it is not. */}
         <KillRun run={run} />
+        {/* Renders itself only on a failed run the server offers to re-run,
+            or that has been re-run. */}
+        <RerunRun run={run} />
       </div>
       <dl className="rhead-facts">
         <div>
@@ -95,6 +100,14 @@ function RunHeader({ run }: { run: RunRow }) {
                 ? "strict · no active revision"
                 : `revision ${params.boundary_policy.revision_id}`}
               {" · "}{params.boundary_policy.digest.slice(0, 21)}…
+            </dd>
+          </div>
+        )}
+        {params?.rerun_of && (
+          <div>
+            <dt>re-run of</dt>
+            <dd className="mono">
+              <Link to={withDebug(`/r/${params.rerun_of}`, debug)}>{params.rerun_of}</Link>
             </dd>
           </div>
         )}
