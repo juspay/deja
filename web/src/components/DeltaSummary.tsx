@@ -17,7 +17,7 @@ import { candidateRef } from "../lib/result";
 import { useDebug, withDebug } from "../lib/debug";
 import { comparedDiffs, pollPending, readState, sealLine } from "../lib/deltaPanel";
 import { AcknowledgeLine } from "./Acknowledgements";
-import { callAtAddress, callEvidenceHref } from "../lib/acknowledge";
+import { callAtAddress, callEvidenceHref, effectiveOf, shapeKey } from "../lib/acknowledge";
 import { callComparisonText, deltaRequestCounts, deltaReviewCounts, joinDeltaResponses, responseKey, SAME_AS_RECORDING, type DeltaOutcome as Outcome, type DeltaRequest as Req, type FieldSide } from "../lib/comparison";
 
 /**
@@ -164,16 +164,22 @@ function counts(reqs: Req[]) {
   };
 }
 
-export function Headline({ d }: { d: Delta }) {
+/** `children`: what is left to do about the verdict (the acknowledgement
+ *  line), shown inside it so the page has one verdict, not two. */
+export function Headline({ d, children }: { d: Delta; children?: React.ReactNode }) {
   const v = d.verdict;
   const total = d.covered_correlations;
   const { recVsMain, mainVsPr } = deltaRequestCounts(d);
   const review = deltaReviewCounts(d);
   const inconclusive = total === 0 || d.sides.m.tape_verdict?.inconclusive || d.sides.y.tape_verdict?.inconclusive;
-  const tone = inconclusive ? "neutral" : v.pass ? "good" : "bad";
-  const chip = inconclusive ? "comparison inconclusive" : v.pass ? "no new blocking difference" : "review required";
+  // Acknowledging every blocking shape accepts the delta, so the chip must say so rather than "review required".
+  const acked = !v.pass && effectiveOf(d) === "acknowledged";
+  const tone = inconclusive ? "neutral" : v.pass || acked ? "good" : "bad";
+  const chip = inconclusive ? "comparison inconclusive" : v.pass ? "no new blocking difference" : acked ? "all acknowledged" : "review required";
   const head = inconclusive
     ? "The available evidence does not support a PR impact verdict."
+    : acked
+    ? `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations, and every blocking change is acknowledged.`
     : v.pass
     ? `The delta attributes no new blocking difference to this PR.${recVsMain > 0 ? ` Main has findings relative to the recording on ${recVsMain} request${recVsMain === 1 ? "" : "s"}.` : ""}`
     : `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations.`;
@@ -187,6 +193,7 @@ export function Headline({ d }: { d: Delta }) {
         <span className="review-counts">
           <b>{review.affectedRequests}</b> affected request{review.affectedRequests === 1 ? "" : "s"} · <b>{review.blocking}</b> blocking · <b>{review.informational}</b> informational · {review.shared} shared observations
         </span>
+        {children}
         <span className="fine">PR impact compares these two runs on the same recording. Recording fidelity and changed-code coverage are separate evidence. Repository CI decides which result it requires.</span>
       </div>
       <svg viewBox="0 0 400 120" role="img" aria-label={`recording to main: ${recVsMain} of ${total} differ; main to this PR: ${mainVsPr} of ${total} differ`}>
@@ -489,6 +496,46 @@ function CleanList({ reqs }: { reqs: Req[] }) {
   );
 }
 
+/**
+ * The deepest span every row sits under, by name: the same span can be
+ * reached from more than one flow (a webhook raised from confirm and from
+ * retrieve), so the paths are not compared from the root. Never a row's own
+ * call span, nor the request's root (its first two spans). Null when nothing
+ * below the root is shared. Where the changes are, not why — the rows' order
+ * and lanes are hints.
+ */
+export function sharedParent(rows: DeltaRow[]): { label: string; full: string } | null {
+  const paths = rows.map((r) => (r.address.kind === "call" ? r.address.span_path.split(">").slice(0, -1) : null));
+  if (paths.length < 2 || paths.some((p) => !p)) return null;
+  const all = paths as string[][];
+  const name = [...all[0]].reverse().find((span) => all.every((p) => p.lastIndexOf(span) >= 2));
+  if (!name) return null;
+  const via = [...new Set(all.map((p) => p.slice(0, p.lastIndexOf(name) + 1).join(" › ")))];
+  return { label: name, full: via.join("\n") };
+}
+
+type Shape = { key: string; rows: DeltaRow[]; blocking: boolean; family: string };
+
+/** Rows that are the same change — same call at the same place, same lane
+ *  hint — as one shape, blocking first, then the most requests first. */
+function shapesOf(rows: DeltaRow[]): Shape[] {
+  const by = new Map<string, Shape>();
+  for (const row of rows) {
+    const key = shapeKey(row);
+    const family = deltaFamily(row.bucket);
+    const shape = by.get(key);
+    if (!shape) by.set(key, { key, rows: [row], blocking: row.blocking, family });
+    else {
+      shape.rows.push(row);
+      shape.blocking ||= row.blocking;
+      if (shape.family !== family) shape.family = "changed or new";
+    }
+  }
+  return [...by.values()].sort((a, b) => Number(b.blocking) - Number(a.blocking) || b.rows.length - a.rows.length || a.key.localeCompare(b.key));
+}
+
+const FAMILY_LABEL: Record<string, string> = { introduced: "new call", changed: "changed call" };
+
 /** Every boundary uses the same published address; hosts are not connector identities.
  *  `callsLoading`: the call ledger is still on its way. Until it arrives every
  *  row would say its comparison was not published, which is not yet known. */
@@ -497,9 +544,9 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
   const all = d.rows.filter((row) => row.address.kind === "call");
   const specific = all.filter((row) => ["changed", "introduced"].includes(deltaFamily(row.bucket)));
   const shared = all.filter((row) => !specific.includes(row));
-  const table = (rows: DeltaRow[]) => (
+  const table = (rows: DeltaRow[], grouped = false) => (
     <table className="boundary-observations">
-      <thead><tr><th>requirement</th><th>boundary · operation</th><th>request</th><th>published comparison</th><th>evidence</th></tr></thead>
+      <thead><tr>{!grouped && <><th>requirement</th><th>boundary · operation</th></>}<th>request</th><th>published comparison</th><th>evidence</th></tr></thead>
       <tbody>{[...rows].sort((a, b) => Number(b.blocking) - Number(a.blocking)).map((row, index) => {
         const address = row.address;
         if (address.kind !== "call") return null;
@@ -507,8 +554,10 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
         const call = callAtAddress(address, calls);
         const href = exact ?? `/r/${runId}?case=${encodeURIComponent(address.correlation)}`;
         return <tr key={index}>
-          <td><span className={`chip ${row.blocking ? "fail" : "muted"}`}>{row.blocking ? "blocking" : "informational"}</span><div className="hint">{deltaFamily(row.bucket)}</div></td>
-          <td><code>{address.boundary} · {address.operation}</code><div className="hint">{address.span_path.split(">").slice(-2).join(" › ")}</div></td>
+          {!grouped && <>
+            <td><span className={`chip ${row.blocking ? "fail" : "muted"}`}>{row.blocking ? "blocking" : "informational"}</span><div className="hint">{deltaFamily(row.bucket)}</div></td>
+            <td><code>{address.boundary} · {address.operation}</code><div className="hint">{address.span_path.split(">").slice(-2).join(" › ")}</div></td>
+          </>}
           <td className="mono" title={address.correlation}>{short(address.correlation)}</td>
           <td>{call ? callComparisonText(call) : callsLoading ? "loading the comparison…" : "Comparison details not published at this exact address."}<div className="hint">candidate against recording</div></td>
           <td><Link to={withDebug(href, debug)}>{exact ? "Open exact event →" : "Open request →"}</Link></td>
@@ -516,13 +565,49 @@ export function BoundaryObservations({ d, calls, runId, callsLoading = false }: 
       })}</tbody>
     </table>
   );
+  const shapes = shapesOf(specific);
+  const parent = sharedParent(specific);
+  const requests = new Set(specific.map((row) => row.address.correlation)).size;
+  const blockingShapes = shapes.filter((s) => s.blocking).length;
   return <>
-    <Fold title="Boundary changes introduced by this PR" count={`${specific.filter((row) => row.blocking).length} blocking · ${specific.filter((row) => !row.blocking).length} informational`} open={specific.length > 0}>
-      <p className="hint">Database, configuration, key management and network calls use the same comparison. Multiple observations can reflect one change; their order alone does not prove causality.</p>
-      {specific.length ? table(specific) : <p className="hint">No introduced or changed boundary observations were published.</p>}
+    <Fold
+      title="Boundary changes introduced by this PR"
+      count={specific.length ? `${shapes.length} boundary shape${shapes.length === 1 ? "" : "s"} (${blockingShapes} blocking) · ${specific.length} observations in ${requests} request${requests === 1 ? "" : "s"}` : "none"}
+      open={specific.length > 0}
+    >
+      {parent && (
+        <p className="shape-parent">
+          All {shapes.length === 1 ? "of them are" : `${shapes.length} shapes are`} under <code title={parent.full}>{parent.label}</code>.
+        </p>
+      )}
+      {specific.length ? (
+        <div className="shapes">
+          {shapes.map((shape) => {
+            const first = shape.rows[0].address;
+            if (first.kind !== "call") return null;
+            const where = first.span_path.split(">").slice(-2).join(" › ");
+            const lane = shape.rows[0].lane;
+            const n = new Set(shape.rows.map((row) => row.address.correlation)).size;
+            return (
+              <details className="shape" key={shape.key}>
+                <summary>
+                  <span className="what">
+                    <code>{first.boundary} · {first.operation}</code>
+                    <span className="hint">{where} · {lane ? `${lane.connector} · ${lane.flow}` : "no connector call"}</span>
+                  </span>
+                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{shape.blocking ? "blocking" : "informational"} · {FAMILY_LABEL[shape.family] ?? shape.family}</span></span>
+                  <span className="n">{n} request{n === 1 ? "" : "s"}</span>
+                </summary>
+                {table(shape.rows, true)}
+              </details>
+            );
+          })}
+        </div>
+      ) : <p className="hint">No introduced or changed boundary observations were published.</p>}
+      <p className="hint">Database, configuration, key management and network calls use the same comparison. A shape is one call at one place; its requests can reflect one change, and their order alone does not prove causality.</p>
     </Fold>
-    {shared.length > 0 && <Fold title="Other boundary observations" count={`${shared.length} shared with baseline or restored to the recording`}>
-      <p className="hint">Shared differences are not attributed to this PR. They still matter when assessing recording fidelity.</p>
+    {shared.length > 0 && <Fold title="Shared with main, or restored by this PR" count={`${shared.length} boundary observations shared with baseline or restored to the recording`}>
+      <p className="hint">Shared differences are not attributed to this PR; restored ones are where this PR is back on the recording. Both still matter when assessing recording fidelity.</p>
       {table(shared)}
     </Fold>}
   </>;
@@ -687,9 +772,9 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
           ) : prRead.state === "pending" ? (
             <p className="hint">loading the responses…</p>
           ) : (
-            <Headline d={d} />
+            <Headline d={d}><AcknowledgeLine runId={runId} d={d} /></Headline>
           )}
-          <AcknowledgeLine runId={runId} d={d} />
+          {prRead.state !== "ok" && <AcknowledgeLine runId={runId} d={d} />}
           {mainRead.state === "failed" && (
             <p className="err">
               Main's response diffs could not be read, so its field and status columns are unknown (—): {mainRead.reason}
@@ -698,9 +783,15 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
           {mainRead.state === "pending" && prRead.state === "ok" && <p className="hint">loading main's responses…</p>}
           {calls.error && <p className="err">Boundary evidence could not be read: {String(calls.error)}. The published delta remains visible; exact event links are unavailable.</p>}
           <BoundaryObservations d={d} calls={calls.data ?? []} runId={runId} callsLoading={calls.isLoading} />
-          {prRead.state === "ok" && reqs.length > 0 && (
-            <>
-              <p className="hint">{reqs.filter((r) => r.outcome === "same" || r.outcome === "clean").length} of {reqs.length} published responses have no PR-specific status or body delta. Boundary observations are counted separately above.</p>
+          {prRead.state === "ok" && reqs.length > 0 && (() => {
+            const prSpecific = reqs.filter((r) => r.outcome !== "same" && r.outcome !== "clean").length;
+            return (
+            <Fold
+              title="Responses"
+              count={prSpecific ? `${prSpecific} of ${reqs.length} with a PR-specific status or body change` : `no PR-specific status or body change in ${reqs.length}`}
+              open={prSpecific > 0}
+            >
+              <p className="hint">{reqs.length - prSpecific} of {reqs.length} published responses have no PR-specific status or body delta. Boundary observations are counted separately above.</p>
               <Fold title="The three comparisons, in numbers" count="requests, then what differed inside them">
                 <Matrix d={d} mainKnown={mainRead.state === "ok"} />
               </Fold>
@@ -718,8 +809,9 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
                 <OutcomeGroup key={o} outcome={o} reqs={reqs.filter((r) => r.outcome === o)} runId={runId} mainSha={mainSha} open={o !== "same"} />
               ))}
               <CleanList reqs={reqs.filter((r) => r.outcome === "clean")} />
-            </>
-          )}
+            </Fold>
+            );
+          })()}
           <Coverage d={d} />
         </>
       )}
