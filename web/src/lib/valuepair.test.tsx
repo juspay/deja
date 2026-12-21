@@ -41,4 +41,10 @@ describe("a document diff costs nothing until it is read", () => {
     expect(out).not.toContain("data-diff");
     expect(performance.now() - start).toBeLessThan(1000);
   });
+
+  it("sizes a large unparsed body without overflowing the stack", () => {
+    // A non-JSON body keeps its bytes as one number per byte; 200k of them once overflowed a spread.
+    const body = (fill: number) => ({ json: null, raw_bytes: new Array(200_000).fill(fill) });
+    expect(() => html(body(1), body(2))).not.toThrow();
+  });
 });

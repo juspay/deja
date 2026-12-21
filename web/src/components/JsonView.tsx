@@ -116,14 +116,17 @@ export function ValuePair({
 /** Above this many values a line diff costs seconds (its LCS is quadratic), so the sides are shown apart. */
 const DIFF_CAP = 2000;
 
-/** Counts a value's nodes, stopping once past `cap`. */
+/** Counts a value's nodes, stopping once past `cap`: O(cap), whatever the value's size. */
 function sizeOf(v: unknown, cap: number): number {
   let n = 0;
-  const stack = [v];
+  const stack: unknown[] = [v];
   while (stack.length && n <= cap) {
     const x = stack.pop();
     n += 1;
-    if (typeof x === "object" && x !== null) stack.push(...Object.values(x));
+    if (typeof x !== "object" || x === null) continue;
+    // No spread: an unparsed body's bytes are one number each, too many for one call's arguments.
+    const kids = Array.isArray(x) ? x : Object.values(x);
+    for (let i = 0; i < kids.length && n + stack.length <= cap; i++) stack.push(kids[i]);
   }
   return n;
 }
