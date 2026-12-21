@@ -9,7 +9,7 @@
 // the difference away, so a real divergence was reported as agreement.
 
 import { describe, expect, test } from "vitest";
-import { diffArgs, summarizeLeaves } from "./argdiff";
+import { diffArgs, expandDocuments, summarizeLeaves } from "./argdiff";
 
 /** The single line a row shows for the first changed leaf. */
 function line(recorded: unknown, candidate: unknown): string {
@@ -158,5 +158,46 @@ describe("an array that only changed order", () => {
     const leaves = diffArgs({ pm: ["card", "upi"] }, { pm: ["card", "netbanking"] });
     expect(leaves).toHaveLength(1);
     expect(leaves[0].path).toBe("pm[1]");
+  });
+});
+
+describe("documents carried inside other values", () => {
+  const b64 = (v: unknown) => btoa(JSON.stringify(v));
+  test("compares base64 that carries JSON as that JSON, down to the field that changed", () => {
+    const a = { request: { data: b64({ headers: [["x-version", "1"]], body: { content: { object: { amount: 10 } } } }) } };
+    const b = { request: { data: b64({ headers: [["x-version", "1"]], body: { content: { object: { amount: 10, payment_token: "tok" } } } }) } };
+    expect(diffArgs(a, b).map((d) => d.path)).toEqual(["request.data(base64 json).body.content.object.payment_token"]);
+  });
+  test("leaves an ordinary token a string", () => {
+    expect(diffArgs({ t: "abcdefghijklmnopqrstuv" }, { t: "abcdefghijklmnopqrstuw" }).map((d) => d.path)).toEqual(["t"]);
+  });
+  test("reads a body from its parsed form, not byte by byte", () => {
+    const a = { request_body: { json: { a: 1 }, raw_bytes: [1, 2, 3], bytes_len: 3 } };
+    const b = { request_body: { json: { a: 2 }, raw_bytes: [1, 2, 4, 5], bytes_len: 4 } };
+    expect(diffArgs(a, b).map((d) => d.path).sort()).toEqual(["request_body.bytes_len", "request_body.json.a"]);
+  });
+});
+
+describe("documents opened for reading", () => {
+  test("a base64 JSON payload inside a request reads as its fields", () => {
+    const v = { request: { data: btoa(JSON.stringify({ body: JSON.stringify({ a: 1 }) })) } };
+    expect(expandDocuments(v)).toEqual({ value: { request: { data: { body: { a: 1 } } } }, decoded: true });
+  });
+  test("a body keeps its parsed form and drops its bytes", () => {
+    expect(expandDocuments({ json: { a: 1 }, raw_bytes: [1, 2] })).toEqual({ value: { json: { a: 1 } }, decoded: true });
+  });
+  test("leaves plain values alone", () => {
+    expect(expandDocuments({ id: "pay_123", n: 2 })).toEqual({ value: { id: "pay_123", n: 2 }, decoded: false });
+  });
+});
+
+describe("a body the recorder could not parse", () => {
+  // The recorder writes `json: null` for a non-JSON body; its bytes are then the only evidence.
+  const body = (bytes: number[]) => ({ bytes_len: bytes.length, json: null, raw_bytes: bytes });
+  test("two different binary bodies of one length still differ", () => {
+    expect(diffArgs(body([1, 2, 3]), body([1, 9, 3])).length).toBeGreaterThan(0);
+  });
+  test("keeps the bytes when nothing was parsed", () => {
+    expect(expandDocuments(body([1, 2])).value).toEqual(body([1, 2]));
   });
 });

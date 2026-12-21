@@ -112,14 +112,18 @@ function failureText(run: ScoredRun): string | null {
 export function resultOf(run: ScoredRun): RunResult {
   const state = (run.state || "").toLowerCase();
 
-  // 1. Still moving.
+  // 1. Still moving. "queued" is its own label: waiting for a slot and
+  // replaying are different answers to "is it doing anything?".
   if (!TERMINAL.has(state)) {
+    // Runs are stored 'pending'; "queued" is a stage. Same rule as the scheduler (scheduler.rs QUEUED_STAGE).
+    const queued = ["", "pending", "queued"].includes(state) && (!run.live?.stage || run.live.stage.startsWith("queued"));
+    const stage = liveStageOf(run);
     return {
       state: "RUNNING",
-      label: "running",
+      label: queued ? "queued" : "running",
       tone: "neutral",
-      headline: run.live?.stage
-        ? `in progress — ${run.live.stage}`
+      headline: stage
+        ? `${queued ? "queued" : "in progress"} — ${stage}`
         : `in progress — ${state || "queued"}`,
       detail: null,
       guard: null,
@@ -215,6 +219,70 @@ export function resultOf(run: ScoredRun): RunResult {
     detail: reason,
     guard: null,
   };
+}
+
+/**
+ * What main's baseline run says about a pull request run that failed.
+ *
+ * A failed run has no verdict, so the first question about it is whose failure
+ * it is. The pipeline replays main at the merge-base beside every pull
+ * request; when that run failed too, the failure is not specific to the pull
+ * request (on 2026-12-17 a config crash failed main and the pull request alike). When
+ * main completed, only the pull request's run failed — its build, or a one-off
+ * the retry will show. Stated as what the baseline did, never as a cause: both
+ * runs failing says the failure is shared, not why.
+ *
+ * Null when it does not apply — the run did not fail, names no baseline, or is
+ * a baseline itself — or when the baseline has not been read.
+ */
+export function baselineContext(
+  run: ScoredRun,
+  baseline: ScoredRun | null | undefined,
+): { shared: boolean | null; text: string } | null {
+  if ((run.state || "").toLowerCase() !== "failed") return null;
+  const p = runParams(run);
+  if (!p?.delta_against || p.purpose === "baseline" || !baseline) return null;
+  const state = (baseline.state || "").toLowerCase();
+  // A baseline on another recording replayed other traffic: its outcome says nothing about this one.
+  if ((run.recording_id ?? "") !== (baseline.recording_id ?? "")) {
+    return { shared: null, text: "Main's baseline run replayed a different recording, so it cannot say whether this failure is specific to this pull request." };
+  }
+  if (state === "failed") {
+    return { shared: true, text: "Main's baseline run failed too, so this failure is not specific to this pull request." };
+  }
+  if (state === "completed") {
+    return { shared: false, text: "Main's baseline run completed on the same recording; only this pull request's run failed. A retry tells a one-off failure from one this build causes." };
+  }
+  return { shared: null, text: "Main's baseline run has not finished yet." };
+}
+
+/** How often to re-read a baseline run: every 5 s until it settles, then never. */
+export function baselinePollMs(state: string | null | undefined): number | false {
+  return ["completed", "failed", "cancelled"].includes((state || "").toLowerCase()) ? false : 5000;
+}
+
+/** Where a run that is still moving is, from its worker's live state:
+ *  "[4/6] seeding sidecar stores", or the queue's own words while it waits.
+ *  Null when the row carries no live state. */
+export function liveStageOf(run: ScoredRun): string | null {
+  const live = run.live;
+  if (!live?.stage) return null;
+  return live.step > 0 && live.steps_total > 0 ? `[${live.step}/${live.steps_total}] ${live.stage}` : live.stage;
+}
+
+/** A long failure message split for reading: the first sentence (what
+ *  happened), the sentence that quotes the crash's own error when there is
+ *  one, and the rest (where, and why the run was stopped). Short messages are
+ *  returned whole as the lead. Nothing is dropped: lead + rest is the text. */
+export function failureLead(text: string): { lead: string; firstError: string | null; rest: string | null } {
+  const t = text.trim();
+  if (t.length <= 160) return { lead: t, firstError: null, rest: null };
+  const end = t.search(/\.\s+(?=[A-Z])|\n/);
+  if (end < 0) return { lead: t, firstError: null, rest: null };
+  const lead = t.slice(0, end + 1).trim();
+  const rest = t.slice(end + 1).trim();
+  const fe = rest.match(/First error: [^\n]*$/);
+  return { lead, firstError: fe ? fe[0] : null, rest: rest || null };
 }
 
 /**

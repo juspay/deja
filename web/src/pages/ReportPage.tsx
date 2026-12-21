@@ -2,13 +2,14 @@ import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, ChangeReach } from "../lib/api";
-import { candidateRef, resultOf, RunResult } from "../lib/result";
-import { useDebug, withDebug } from "../lib/debug";
+import { baselineContext, baselinePollMs, candidateRef, resultOf, RunResult } from "../lib/result";
+import { stageElapsedMs, useDebug, withDebug } from "../lib/debug";
+import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
 import { RerunRun } from "../components/RerunRun";
-import UnifiedView from "../components/UnifiedView";
+import UnifiedView, { revealExecution } from "../components/UnifiedView";
 import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
@@ -43,8 +44,10 @@ function took(run: RunRow): string | null {
 }
 
 function RunHeader({ run }: { run: RunRow }) {
+  const debug = useDebug();
   const cand = candidateRef(run);
   const params = runParams(run);
+  const gh = githubLinksOf(run);
   // What was SCORED, else what was ASKED FOR. The scorecard's scope is the
   // stronger claim (it names the cases the verdict judged), but a run that
   // never scored still knows what it was scoped to, because the request is on
@@ -54,7 +57,6 @@ function RunHeader({ run }: { run: RunRow }) {
   const scopeSource = scored ? "as scored" : "as requested";
   const wholeSession = !scope && params !== null;
   const dur = took(run);
-  const debug = useDebug();
   return (
     <div className="rhead">
       <div className="rhead-top">
@@ -73,6 +75,22 @@ function RunHeader({ run }: { run: RunRow }) {
           <dt>candidate</dt>
           <dd className="mono" title={cand.full}>{cand.label}</dd>
         </div>
+        {(gh.pr || gh.commit) && (
+          <div>
+            <dt>{params?.purpose === "baseline" || !gh.pr ? "commit" : "pull request"}</dt>
+            <dd>
+              {gh.pr && params?.purpose !== "baseline" && <a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a>}
+              {gh.pr && params?.purpose !== "baseline" && gh.commit && " @ "}
+              {gh.commit && <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer" title="head commit">{gh.commit.label}</a>}
+            </dd>
+          </div>
+        )}
+        {params?.delta_against && (
+          <div>
+            <dt>baseline</dt>
+            <dd><Link to={withDebug(`/r/${params.delta_against}`, debug)} title={params.delta_against}>main's run</Link></dd>
+          </div>
+        )}
         <div>
           <dt>recording</dt>
           <dd className="mono">{run.recording_id ?? "—"}</dd>
@@ -112,14 +130,11 @@ function RunHeader({ run }: { run: RunRow }) {
           </div>
         )}
         <div>
-          <dt>run by</dt>
-          <dd>{run.created_by}</dd>
-        </div>
-        <div>
-          <dt>when</dt>
-          <dd title={new Date(run.created_at).toISOString()}>
+          <dt>when · by</dt>
+          <dd title={`${new Date(run.created_at).toISOString()} · ${run.created_by}`}>
             {new Date(run.created_at).toLocaleString()}
             {dur ? ` · ${dur}` : ""}
+            <span className="by"> · {run.created_by}</span>
           </dd>
         </div>
       </dl>
@@ -457,7 +472,7 @@ function ChangeReachPanel({ run }: { run: RunRow }) {
         </span>
       </div>
       {countsDisagree && (
-        <p className="err">Coverage reports {d.driven_requests} driven requests, while this scorecard reports {driven}. These totals disagree; coverage is not proof that the changed behavior was tested.</p>
+        <p className="hint">Coverage reports {d.driven_requests} driven requests, while this scorecard reports {driven}. These totals disagree; coverage is not proof that the changed behavior was tested.</p>
       )}
       {d.caveats.map((c, i) => (
         <div className="trustrow warn" key={i}>
@@ -585,21 +600,23 @@ function CorrelationTable({ run }: { run: RunRow }) {
 
 /* ----------------------------------------------------------------- debug --- */
 
-function StageTimeline({ stages }: { stages: StageRow[] }) {
+function StageTimeline({ stages, runFinishedAt }: { stages: StageRow[]; runFinishedAt: string | null }) {
   if (stages.length === 0) return <p className="hint">no stage history</p>;
   return (
     <div className="stages">
       {stages.map((s) => {
-        const ms =
-          (s.finished_at ? new Date(s.finished_at).getTime() : Date.now()) -
-          new Date(s.started_at).getTime();
+        const { ms, lateMs } = stageElapsedMs(s, runFinishedAt);
+        const late = lateMs >= 60_000 ? `closed ${Math.round(lateMs / 60_000)}m after the run ended` : null;
         return (
           <div className="stagebar" key={s.id}>
             <span className={`chip ${s.status}`}>{s.status}</span>
             <span className="name">
               {s.step != null && s.steps_total ? `[${s.step}/${s.steps_total}] ` : ""}{s.stage}
             </span>
-            <span className="dur">{ms < 1000 ? "<1s" : `${(ms / 1000).toFixed(0)}s`}</span>
+            <span className="dur" title={late ?? undefined}>
+              {ms < 1000 ? "<1s" : `${(ms / 1000).toFixed(0)}s`}
+              {late && <span className="hint"> · {late}</span>}
+            </span>
           </div>
         );
       })}
@@ -652,7 +669,7 @@ function DebugSection({ run, result }: { run: RunRow; result: RunResult }) {
   return (
     <section className="debugzone">
       <h2>Raw sources <span className="hint">(?debug=1)</span></h2>
-      <details open><summary>stages</summary><StageTimeline stages={stages.data ?? []} /></details>
+      <details open><summary>stages</summary><StageTimeline stages={stages.data ?? []} runFinishedAt={active ? null : run.finished_at} /></details>
       <details><summary>logs</summary><Logs runId={runId} active={active} /></details>
       <details><summary>artifacts</summary><ArtifactTable list={artifacts.data ?? []} /></details>
       {/* The raw execution graph is no longer a separate view: it is the
@@ -663,6 +680,35 @@ function DebugSection({ run, result }: { run: RunRow; result: RunResult }) {
         <pre className="log">{JSON.stringify(run, null, 2)}</pre>
       </details>
     </section>
+  );
+}
+
+/**
+ * Under a failed pull request run's verdict: did main's baseline run fail too?
+ * The answer is what separates "this PR broke something" from "the replay
+ * could not run for anyone" — see `baselineContext`. The baseline is the run
+ * the pull request run already names, read with the same query key the delta
+ * panel uses, so it costs one request at most.
+ */
+function BaselineContextLine({ run }: { run: RunRow }) {
+  const debug = useDebug();
+  const against = runParams(run)?.delta_against ?? "";
+  const failed = (run.state || "").toLowerCase() === "failed";
+  const baseline = useQuery({
+    queryKey: ["run", against],
+    queryFn: () => api.run(against),
+    enabled: failed && !!against,
+    // Window-focus refetch is off app-wide, so an unfinished baseline is polled until it settles.
+    refetchInterval: (q) => baselinePollMs(q.state.data?.state),
+  });
+  if (failed && against && baseline.isError) return <p className="hint">Main's baseline run could not be read.</p>;
+  const said = baselineContext(run, baseline.data);
+  if (!said) return null;
+  return (
+    <p className={said.shared === false ? "err" : "hint"}>
+      {said.text}{" "}
+      <Link to={withDebug(`/r/${against}`, debug)}>Open main's run →</Link>
+    </p>
   );
 }
 
@@ -698,9 +744,11 @@ export default function ReportPage() {
   const { runId = "" } = useParams();
   const debug = useDebug();
   const location = useLocation();
+  // Opening debug keeps the case/node/side the reader is on.
+  const debugHref = withDebug(location.pathname + location.search, true);
   const runsUrl = location.state?.runsUrl;
   const returnTo = typeof runsUrl === "string" && (runsUrl === "/runs" || runsUrl.startsWith("/runs?")) ? runsUrl : "/runs";
-  const [, setParams] = useSearchParams();
+  const [searchParams, setParams] = useSearchParams();
 
   const run = useQuery({
     queryKey: ["run", runId],
@@ -727,6 +775,16 @@ export default function ReportPage() {
     queryFn: () => api.httpDiffs(runId),
     enabled: isReplay && scored,
   });
+
+  // A pull request run's delta says which requests hold its own changes. Same
+  // query as the delta panel's, so this reads its cache rather than refetching.
+  const against = run.data ? runParams(run.data)?.delta_against ?? "" : "";
+  const delta = useQuery({
+    queryKey: ["delta", runId, against],
+    queryFn: () => api.delta(runId, against),
+    enabled: !!against,
+  });
+  const prDelta = delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
 
   const evidence = React.useMemo(
     () =>
@@ -757,7 +815,7 @@ export default function ReportPage() {
         },
         { replace: true },
       );
-      document.getElementById("execution")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      revealExecution(true);
     },
     [setParams],
   );
@@ -779,6 +837,7 @@ export default function ReportPage() {
         <DeltaPanel runId={r.run_id} against={runParams(r)?.delta_against ?? ""} />
       )}
       <RecordingFidelity run={r} result={result} paired={!!runParams(r)?.delta_against} />
+      <BaselineContextLine run={r} />
       {isReplay && scored && !runParams(r)?.delta_against && (
         <p className="hint delta-link">
           This verdict is against the tape.{" "}
@@ -790,13 +849,18 @@ export default function ReportPage() {
 
       {isReplay && scored && (
         <>
-          <section>
-            <h2>Coverage and confidence</h2>
-            <TrustStrip run={r} />
-            <ChangeReachPanel run={r} />
-          </section>
+          {/* On a pull request run the question is PR impact, above; what
+              follows is supporting evidence, one line each until opened. A
+              run with no baseline has no PR impact, so its evidence is open. */}
+          <details className="delta-box report-fold" open={!runParams(r)?.delta_against}>
+            <summary className="head"><span className="t">Coverage and confidence</span><span className="c">scope, matching and changed-code reach</span></summary>
+            <div className="body">
+              <TrustStrip run={r} />
+              <ChangeReachPanel run={r} />
+            </div>
+          </details>
 
-          <details className="delta-box">
+          <details className="delta-box report-fold">
             <summary className="head"><span className="t">Recording comparison diagnostics</span><span className="c">findings, requests and boundaries against the recording</span></summary>
             <div className="body">
             <h3>Findings against the recording</h3>
@@ -833,31 +897,36 @@ export default function ReportPage() {
               were two tabs answering halves of the same question — "where did
               this go wrong" and "what exactly changed there". They are one
               tree with one detail panel now. */}
-          <section id="execution">
-            <h2>Execution — recorded against replayed</h2>
-            <UnifiedView
-              runId={runId}
-              scorecard={r.scorecard}
-              systemName={
-                typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
-              }
-            />
-          </section>
+          <details className="delta-box report-fold" id="execution" open={!runParams(r)?.delta_against || searchParams.has("case")}>
+            <summary className="head"><span className="t">Requests and call graph</span><span className="c">recorded against replayed, one request at a time</span></summary>
+            <div className="body">
+              <UnifiedView
+                runId={runId}
+                scorecard={r.scorecard}
+                delta={prDelta}
+                against={against || undefined}
+                systemName={
+                  typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
+                }
+              />
+            </div>
+          </details>
         </>
       )}
 
       {isReplay && !scored && (
         <p className="hint">
           Nothing was scored, so there is no evidence to report. The failure above is all that is
-          known — add <code>?debug=1</code> to this URL for the stage history and logs.
+          known
+          {!debug && <> — <Link to={debugHref} state={location.state}>show the stage history and logs</Link></>}.
         </p>
       )}
 
       {debug && <DebugSection run={r} result={result} />}
       {!debug && (
         <p className="hint debughint">
-          Need the raw sources? Add <code>?debug=1</code> to this URL for stages, logs, artifacts
-          and the execution graph.
+          Need the raw sources? <Link to={debugHref} state={location.state}>Show stages, logs, artifacts and the run row</Link>{" "}
+          (<code>?debug=1</code>).
         </p>
       )}
     </>

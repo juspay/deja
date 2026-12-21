@@ -71,7 +71,8 @@ struct AppState {
     cd: Option<Arc<deja_orchestrator::cd::CdConfig>>,
     /// One process-wide lock serializes baseline re-points with file-side
     /// RunEvent read-modify-writes, preventing either snapshot from overwriting
-    /// the other's changes. Store-only events do not need the file lock.
+    /// the other's changes. Store-only events do not need the file lock. The
+    /// run scheduler takes it too, to write a queued run's position.
     repoints: Arc<tokio::sync::Mutex<()>>,
     /// Serializes re-runs, so two presses on one failed run start it once.
     reruns: Arc<tokio::sync::Mutex<()>>,
@@ -295,6 +296,10 @@ async fn main() {
                 // SUSPENDED and this loop resumes it when the pool has room.
                 deja_orchestrator::executor::scheduler::spawn(
                     store.clone(),
+                    deja_orchestrator::executor::scheduler::LiveRecords {
+                        root: state.root.clone(),
+                        lock: state.repoints.clone(),
+                    },
                     k.incluster.clone(),
                     k.cfg.clone(),
                     k.scheduler_capacity,
@@ -2337,6 +2342,19 @@ async fn v1_run_page(
             } else {
                 None
             };
+            // A run still moving carries its worker's live stage, as on
+            // `GET /runs/{id}`, so the list can say where it is ("queued",
+            // "[4/6] seeding sidecar stores") instead of a bare "running".
+            // Only unfinished rows read the live file: a finished row's live
+            // state adds nothing the row does not already say.
+            let rows: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let mut body = serde_json::to_value(row).unwrap_or_default();
+                    attach_live(&st.root, &row.run_id, &row.state, &mut body);
+                    body
+                })
+                .collect();
             json_ok_ser(&serde_json::json!({ "rows": rows, "next_cursor": next_cursor }))
         }
         Err(e) => error_resp(500, &format!("page runs: {e}")),
@@ -2344,6 +2362,15 @@ async fn v1_run_page(
 }
 
 /// The worker's live file-store snapshot as the `live` sub-object.
+/// Add an unfinished run's live stage to its page row as `live`.
+fn attach_live(root: &HarnessRoot, run_id: &str, state: &str, body: &mut serde_json::Value) {
+    if !matches!(state, "completed" | "failed") {
+        if let Ok(live) = runs::get(root, run_id) {
+            body["live"] = live_json(&live);
+        }
+    }
+}
+
 fn live_json(live: &Run) -> serde_json::Value {
     serde_json::json!({
         "status": live.status,
@@ -7095,6 +7122,32 @@ mod tests {
         assert!(run_page_cursor(Some("garbage")).is_err());
         assert!(
             run_page_cursor(Some(r#"{"created_at":"2026-11-24T08:13:00Z","run_id":""}"#)).is_err()
+        );
+    }
+
+    #[test]
+    fn run_history_rows_carry_the_live_stage_only_while_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        deja_orchestrator::write_json(&state.root.run_path("run-live"), &pending_run("run-live"))
+            .unwrap();
+        let mut waiting = serde_json::json!({});
+        attach_live(&state.root, "run-live", "pending", &mut waiting);
+        assert!(
+            waiting["live"].is_object(),
+            "an unfinished row says where it is"
+        );
+        let mut done = serde_json::json!({});
+        attach_live(&state.root, "run-live", "completed", &mut done);
+        assert!(
+            done.get("live").is_none(),
+            "a finished row reads no live file"
+        );
+        let mut gone = serde_json::json!({});
+        attach_live(&state.root, "no-such-run", "pending", &mut gone);
+        assert!(
+            gone.get("live").is_none(),
+            "a missing live file adds nothing"
         );
     }
 

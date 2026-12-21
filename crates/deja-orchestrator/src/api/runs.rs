@@ -898,7 +898,9 @@ mod tests {
                     count: 2,
                     last_reason: Some(reason.into()),
                     last_exit_code: Some(code),
+                    last_signal: None,
                 }),
+                None,
             )
         }
 
@@ -934,6 +936,7 @@ mod tests {
                     reason: "ImagePullBackOff".into(),
                     message: "Back-off pulling image".into(),
                 }),
+                None,
             );
             for message in [
                 orphan,

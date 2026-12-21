@@ -47,13 +47,21 @@ export type Group = {
   valueChanged: boolean;
 };
 
+/** The key a row is grouped by: its lane hint and its shape. The acknowledge
+ *  page and the report's boundary table both group by it, so "N shapes" is the
+ *  same number on both. */
+export function shapeKey(r: DeltaRow): string {
+  const lane = r.lane ? `${r.lane.connector} · ${r.lane.flow}` : "no connector call";
+  return `${lane} | ${shapeOf(r.address)}`;
+}
+
 export function groupCharged(d: Delta): Group[] {
   const by = new Map<string, Group>();
   for (const r of d.rows) {
     const family = deltaFamily(r.bucket);
     if (!r.blocking || (family !== "introduced" && family !== "changed")) continue;
     const lane = r.lane ? `${r.lane.connector} · ${r.lane.flow}` : "no connector call";
-    const key = `${lane} | ${shapeOf(r.address)}`;
+    const key = shapeKey(r);
     const g = by.get(key);
     if (g) {
       g.rows.push(r);

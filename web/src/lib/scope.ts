@@ -74,3 +74,25 @@ export function changeOf(run: RunSummaryRow): string | null {
   if (p?.label) return p.label;
   return p?.github?.pr_number ? `PR #${p.github.pr_number}` : null;
 }
+
+type Link = { label: string; href: string };
+
+/**
+ * The pull request and commit a run stands for, as links to GitHub.
+ *
+ * Built only from a well-formed `github` block — `owner/name`, a positive PR
+ * number, a hex head sha — so a malformed row renders no link rather than a
+ * URL pointing somewhere unintended. A part that is malformed is left out.
+ */
+export function githubLinksOf(run: Pick<RunSummaryRow, "params">): { pr: Link | null; commit: Link | null } {
+  const g = runParams(run)?.github;
+  const repo = typeof g?.repo === "string" && /^[A-Za-z0-9-]+\/(?!\.\.?$)[\w.-]+$/.test(g.repo) ? g.repo : null;
+  if (!g || !repo) return { pr: null, commit: null };
+  const pr = Number.isSafeInteger(g.pr_number) && g.pr_number > 0
+    ? { label: `PR #${g.pr_number}`, href: `https://github.com/${repo}/pull/${g.pr_number}` }
+    : null;
+  const commit = typeof g.head_sha === "string" && /^[0-9a-f]{7,40}$/i.test(g.head_sha)
+    ? { label: g.head_sha.slice(0, 10), href: `https://github.com/${repo}/commit/${g.head_sha}` }
+    : null;
+  return { pr, commit };
+}

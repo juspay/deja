@@ -1,14 +1,15 @@
 import { MemoryRouter } from "react-router-dom";
 import { RecordingFidelity } from "../pages/ReportPage";
-import { ValueDiverged } from "../components/UnifiedView";
+import { evidenceFolds, Matched, revealExecution, storyArgCalls, ValueDiverged } from "../components/UnifiedView";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
 import { acceptedBodyReasons, callComparisonText, deltaRequestCounts, deltaReviewCounts, httpJudgment, joinDeltaResponses, responseFinding, responseMark, SAME_AS_RECORDING } from "./comparison";
 import { CallComparison, CorrelationOutcome, ResponseEvidence } from "../components/Comparison";
-import { BoundaryObservations, FieldTable, Headline, SideCell } from "../components/DeltaSummary";
+import { BoundaryObservations, FieldTable, Headline, SideCell, sharedParent } from "../components/DeltaSummary";
+import { groupCharged } from "./acknowledge";
 import { buildSpine } from "./spine";
-import { resultOf } from "./result";
+import { failureLead, resultOf } from "./result";
 
 // The third-party raw viewer requires a browser. Keep the actual response
 // panel under server-rendered tests and inspect what it passes to that viewer.
@@ -479,6 +480,15 @@ describe("review evidence hierarchy", () => {
     expect(html).not.toContain("decides the check");
   });
 
+  it("says a delta whose blocking changes are all acknowledged is accepted, not under review", () => {
+    const d = delta([deltaRow("$.metadata", "introduced")]);
+    d.verdict = { ...d.verdict, effective: "acknowledged" };
+    const html = renderToStaticMarkup(<Headline d={d} />);
+    expect(html).toContain("all acknowledged");
+    expect(html).toContain("tone-good");
+    expect(html).not.toContain("review required");
+  });
+
   it.each([0, 1])("does not present an empty or inconclusive comparison as a clean PR impact", (total) => {
     const d = delta([], { covered_correlations: total, verdict: { pass: true, changed: 0, introduced: 0, inherited: 0, resolved: 0, reason: "no difference" } });
     if (total) d.sides.m.tape_verdict = { pass: false, inconclusive: true, reason: "insufficient evidence" };
@@ -497,6 +507,63 @@ describe("review evidence hierarchy", () => {
     expect(html).toContain("Arguments differ under the scorer");
     expect(html).toContain("case=request-a&amp;node=10&amp;side=rep");
     expect(html).not.toContain("Outgoing connector calls");
+  });
+
+  it("says the comparison is loading, not unpublished, while the call ledger is on its way", () => {
+    const address = { kind: "call" as const, correlation: "request-a", boundary: "km", operation: "call_encryption_service", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 };
+    const d = delta([{ ...deltaRow("unused"), address }]);
+    const loading = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" callsLoading /></MemoryRouter>);
+    expect(loading).toContain("loading the comparison");
+    expect(loading).not.toContain("not published");
+    const loaded = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
+    expect(loaded).toContain("not published at this exact address");
+  });
+
+  it("groups the PR's boundary changes into shapes, the same count the acknowledge page uses", () => {
+    const at = (correlation: string, op: string, path: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: op, span_path: path, recorded_event: 1, occurrence: 0 });
+    const encrypt = "HTTP request>ROOT_SPAN>payments_confirm>create_event>crypto_operation>encrypt_via_api";
+    const send = "HTTP request>ROOT_SPAN>payments_confirm>create_event>trigger_webhook>send_request";
+    const rows = [
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-b", "call_encryption_service", encrypt) },
+      { ...deltaRow("unused", "introduced"), address: at("request-a", "send_request", send) },
+    ];
+    const d = delta(rows);
+    const html = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
+    expect(html.match(/<details class="shape"/g)).toHaveLength(2);
+    expect(groupCharged(d)).toHaveLength(2);
+    expect(html).toContain("2 boundary shapes (2 blocking) · 3 observations in 2 requests");
+    // Each shape's own row: request a's encrypt and request b's encrypt are one shape of 2 requests.
+    expect(html).toMatch(/<span class="n">2 requests<\/span>/);
+    expect(html).toMatch(/<span class="n">1 request<\/span>/);
+    expect(html).toContain("blocking · ");
+    // Where they are, by the span they share; never a cause.
+    expect(html).toContain("All 2 shapes are under");
+    expect(sharedParent(rows)?.label).toBe("create_event");
+  });
+
+  it("names no shared parent when the changes share only the request's root", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "db", operation: "find", span_path: path, recorded_event: 1, occurrence: 0 } });
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find"), at("HTTP request>ROOT_SPAN>b>find")])).toBeNull();
+    expect(sharedParent([at("HTTP request>ROOT_SPAN>a>find")])).toBeNull();
+  });
+
+  it("finds the shared span when two flows reach it", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "km", operation: "encrypt", span_path: path, recorded_event: 1, occurrence: 0 } });
+    const parent = sharedParent([
+      at("HTTP request>ROOT_SPAN>payments_confirm>core>raise_webhook>crypto>encrypt"),
+      at("HTTP request>ROOT_SPAN>payments_retrieve>core>raise_webhook>send"),
+    ]);
+    expect(parent?.label).toBe("raise_webhook");
+    expect(parent?.full.split("\n")).toHaveLength(2);
+  });
+
+  it("judges a span name that recurs on a path by its deepest occurrence", () => {
+    const at = (path: string) => ({ ...deltaRow("unused"), address: { kind: "call" as const, correlation: "r", boundary: "km", operation: "encrypt", span_path: path, recorded_event: 1, occurrence: 0 } });
+    // "wrap" is the root's child here, and again deeper: only the deeper one is shared below the root.
+    const parent = sharedParent([at("HTTP request>wrap>a>wrap>x>encrypt"), at("HTTP request>wrap>b>wrap>y>encrypt")]);
+    expect(parent?.label).toBe("wrap");
+    expect(parent?.full).toBe("HTTP request › wrap › a › wrap\nHTTP request › wrap › b › wrap");
   });
 
   it("keeps ledger-published exact node anchors navigable when the optional execution graph is missing", () => {
@@ -523,6 +590,68 @@ describe("review evidence hierarchy", () => {
     expect(html).not.toContain("A recorded response can still be substituted");
   });
 
+  it("decides each evidence fold from the story above and the finding's subject", () => {
+    const args = { version: 1, subject: "arguments", verdict: { kind: "diverged" } } as const;
+    const res = { version: 1, subject: "result", verdict: { kind: "diverged" } } as const;
+    const served = call({ recorded: { args: {}, result: { ok: 1 } }, observed: { args: {} }, comparison: args });
+    const both = call({ recorded: { args: {}, result: { ok: 1 } }, observed: { args: {}, result: { ok: 2 } }, comparison: res });
+    const ctx = { argsInStory: false, hasStory: false, finding: true };
+    expect(evidenceFolds(served, ctx)).toEqual({ args: "raw", argsOpen: true, result: "served", resultOpen: false });
+    expect(evidenceFolds(served, { ...ctx, argsInStory: true, hasStory: true }).args).toBe("hidden");
+    expect(evidenceFolds(served, { ...ctx, hasStory: true }).args).toBe("against");
+    expect(evidenceFolds(both, ctx)).toEqual({ args: "raw", argsOpen: false, result: "diff", resultOpen: true });
+    expect(evidenceFolds(call({ ...served, observed: { args: {}, result: null } }), ctx).result).toBe("served");
+    // A refused call keeps its own branch; a result-subject fold with nothing replayed has no diff to open.
+    expect(evidenceFolds(call({ ...served, stopped: true }), ctx).result).toBe("diff");
+    expect(evidenceFolds(call({ ...served, comparison: res }), ctx).resultOpen).toBe(false);
+    // Agreement opens nothing, and an unsupported comparison version names no subject.
+    expect(evidenceFolds(both, { ...ctx, finding: false })).toMatchObject({ argsOpen: false, resultOpen: false });
+    expect(evidenceFolds(call({ ...served, comparison: { ...args, version: 2 } }), ctx).argsOpen).toBe(false);
+  });
+
+  it("hides a card's arguments only for the tape rows the story actually shows", () => {
+    const calls = [0, 1, 2, 3, 4, 5].map((n) => call({ source_event_global_sequence: n, recorded: { span_path: "request>send" }, observed: { span_path: "request>send" } }));
+    const row = (n: number, m: DeltaRow["m"], bucket: DeltaRow["bucket"] = "changed"): DeltaRow => ({
+      address: { kind: "call", correlation: "request-a", boundary: "api", operation: "send", span_path: "request>send", recorded_event: n, occurrence: 0 },
+      bucket, m, y: { hash: "candidate-identity" }, blocking: true,
+    });
+    // The story shows four rows, PR changes first: the shared tape row at 0 sorts past them and is not shown.
+    const at = { mark: "pr" as const, rows: [row(0, "tape", "inherited"), row(1, "tape"), row(2, { hash: "main" }), row(3, "tape"), row(4, "absent"), row(5, "tape")] };
+    expect([...storyArgCalls(at, calls)]).toEqual([calls[1], calls[3]]);
+    expect(storyArgCalls(undefined, calls).size).toBe(0);
+  });
+
+  it("opens the arguments finding and shows a served response instead of a diff against nothing", () => {
+    const c = call({ kind: "value_diverged", recorded: { args: { a: 1 }, result: { status: "ok" } }, observed: { args: { a: 2 } }, comparison: { version: 1, subject: "arguments", verdict: { kind: "diverged" } } });
+    const html = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} />);
+    expect(html).toContain('<details class="evraw" open=""><summary>Raw captured arguments</summary>');
+    expect(html).toContain('<details class="evraw"><summary>Recorded response (served to the replay)</summary>');
+    expect(html).toContain("The replay served the recorded response; it captured none of its own.");
+    expect(html).not.toContain("only recorded has this");
+    const story = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} argsInStory hasStory />);
+    expect(story).not.toContain("captured arguments");
+    expect(story).not.toContain("full arguments, recorded and replayed");
+    const mainDiffered = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} hasStory />);
+    expect(mainDiffered).toContain("<summary>Arguments against the recording</summary>");
+  });
+
+  it("opens the result fold when the finding is about a result both sides returned", () => {
+    const c = call({ kind: "value_diverged", recorded: { args: {}, result: { n: 1 } }, observed: { args: {}, result: { n: 2 } }, comparison: { version: 1, subject: "result", verdict: { kind: "diverged" } } });
+    const html = renderToStaticMarkup(<ValueDiverged e={{ call: c, sides: ["rec", "rep"] }} />);
+    expect(html).toContain('<details class="evraw" open=""><summary>Raw captured result</summary>');
+    expect(html).toContain('<details class="evraw"><summary>Raw captured arguments</summary>');
+    expect(html).not.toContain("served to the replay");
+  });
+
+  it("keeps a matched call's folds closed, without the story's arguments or a diff against nothing", () => {
+    const c = call({ recorded: { args: { a: 1 }, result: { status: "ok" } }, observed: { args: { a: 1 } } });
+    const html = renderToStaticMarkup(<Matched e={{ call: c, sides: ["rec", "rep"] }} argsInStory hasStory />);
+    expect(html).not.toContain("open=");
+    expect(html).not.toContain("captured arguments");
+    expect(html).toContain("Recorded response (served to the replay)");
+    expect(html).not.toContain("only recorded has this");
+  });
+
   it("keeps failed and zero-request fidelity guards expanded while folding ordinary tape drift", () => {
     const run = { run_id: "candidate", state: "completed", mode: "replay", params: {}, scorecard: scorecard([], { summary: { total_correlations: 11, matched_correlations: 0, http_status_mismatches: 0, http_body_mismatches: 0, side_effect_divergences: 3, resolved_by_rank: {} }, verdict: { pass: false, inconclusive: false, reason: "recording drift" } }) } as RunRow;
     const html = renderToStaticMarkup(<RecordingFidelity run={run} result={resultOf(run)} paired />);
@@ -533,5 +662,43 @@ describe("review evidence hierarchy", () => {
       expect(guardedHtml).not.toContain("<details");
       expect(guardedHtml).toContain("Recording fidelity");
     }
+  });
+});
+
+describe("opening a finding", () => {
+  it("opens the call-graph fold even after the reader collapsed it", () => {
+    class Details { open = false; scrolled = false; scrollIntoView() { this.scrolled = true; } }
+    const fold = new Details();
+    vi.stubGlobal("HTMLDetailsElement", Details);
+    vi.stubGlobal("document", { getElementById: (id: string) => (id === "execution" ? fold : null) });
+    try {
+      revealExecution(true);
+      expect(fold).toMatchObject({ open: true, scrolled: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("failure banner lead", () => {
+  it("keeps a short message whole", () => {
+    expect(failureLead("job failed — candidate exit 1")).toEqual({ lead: "job failed — candidate exit 1", firstError: null, rest: null });
+  });
+  it("leads a long message with its first sentence and surfaces the crash's own error", () => {
+    const text = "Candidate crashed: exit 101, restarted 2×; the run stopped before scoring. Pod example-pod restarted its candidate container. A restarted container comes back cold, so the rest of the replay would diverge at boundaries the candidate never touched. First error: thread 'main' panicked at config: missing field";
+    const r = failureLead(text);
+    expect(r.lead).toBe("Candidate crashed: exit 101, restarted 2×; the run stopped before scoring.");
+    expect(r.firstError).toBe("First error: thread 'main' panicked at config: missing field");
+    expect(text.startsWith(r.lead)).toBe(true);
+  });
+  it("splits the orchestrator's crash wording after its cause", () => {
+    const text = "Candidate container crashed (Error, exit 101), restarted 2×; the run stopped before scoring. Pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101). A restarted container comes back COLD. Failing the run rather than scoring those divergences. First error: thread 'main' panicked at src/config.rs:10:5: missing field `x`";
+    const r = failureLead(text);
+    expect(r.lead).toBe("Candidate container crashed (Error, exit 101), restarted 2×; the run stopped before scoring.");
+    expect(r.firstError).toBe("First error: thread 'main' panicked at src/config.rs:10:5: missing field `x`");
+  });
+  it("does not end the lead at a colon inside the first sentence", () => {
+    const text = "pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101). A restarted container comes back COLD — its in-process state is empty, so the rest of the replay would diverge. Failing the run rather than scoring those divergences";
+    expect(failureLead(text).lead).toBe("pod example-pod: container 'candidate' restarted 2 time(s) during the run (last exit: Error, code 101).");
   });
 });
