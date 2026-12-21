@@ -84,6 +84,20 @@ function parsedDocument(v: unknown): unknown | undefined {
   }
 }
 
+/* A string that carries a JSON document as base64 — an encryption request's
+   `data`, say. Decoded only when the whole string is base64 and the result is
+   an object or array, so ordinary tokens and ids stay strings. */
+function base64Document(v: unknown): unknown | undefined {
+  if (typeof v !== "string" || v.length < 16 || !/^[A-Za-z0-9+/_-]+=*$/.test(v)) return undefined;
+  try {
+    const bin = atob(v.replace(/-/g, "+").replace(/_/g, "/"));
+    const text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+    return parsedDocument(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /* Whether two equal-length arrays hold the same elements in a different order.
    Compared by MULTIPLICITY rather than as sets, so a list that swapped one
    element for a duplicate of another is a change, not a reorder. Only reached
@@ -99,7 +113,12 @@ function isReorder(a: unknown[], b: unknown[]): boolean {
 function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   if (JSON.stringify(rec) === JSON.stringify(cand)) return;
   if (isObj(rec) && isObj(cand)) {
+    // A body captured both parsed and as bytes: the parsed form says what
+    // changed; the bytes would repeat it as thousands of one-byte leaves.
+    // The recorder writes `json: null` for a body that is not JSON; only a real parse stands in for the bytes.
+    const parsedOnBoth = rec.json != null && cand.json != null;
     for (const k of new Set([...Object.keys(rec), ...Object.keys(cand)])) {
+      if (parsedOnBoth && k === "raw_bytes") continue;
       walk(rec[k], cand[k], path ? `${path}.${k}` : k, out);
     }
     return;
@@ -133,12 +152,48 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
     walk(recDoc, candDoc, path ? `${path}(json)` : "(json)", out);
     return;
   }
+  const recB64 = base64Document(rec);
+  const candB64 = base64Document(cand);
+  if (recB64 !== undefined && candB64 !== undefined) {
+    walk(recB64, candB64, path ? `${path}(base64 json)` : "(base64 json)", out);
+    return;
+  }
   // a changed leaf (or array, or shape change)
   const diff: LeafDiff = { path, recorded: rec, candidate: cand };
   if (typeof rec === "string" && typeof cand === "string") {
     diff.highlight = highlightString(rec, cand);
   }
   out.push(diff);
+}
+
+/* A value with the documents it carries opened up, for reading as text: a
+   string holding JSON, or base64 holding JSON, becomes that JSON, and a body
+   captured both parsed and as bytes keeps only its parsed form. Returns
+   whether anything was decoded, so a view can say so. */
+export function expandDocuments(v: unknown): { value: unknown; decoded: boolean } {
+  let decoded = false;
+  const go = (x: unknown): unknown => {
+    const doc = parsedDocument(x) ?? base64Document(x);
+    if (doc !== undefined) {
+      decoded = true;
+      return go(doc);
+    }
+    if (Array.isArray(x)) return x.map(go);
+    if (isObj(x)) {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(x)) {
+        if (k === "raw_bytes" && x.json != null) {
+          decoded = true;
+          continue;
+        }
+        out[k] = go(val);
+      }
+      return out;
+    }
+    return x;
+  };
+  const value = go(v);
+  return { value, decoded };
 }
 
 /* Changed leaves between recorded and candidate argument objects. */
