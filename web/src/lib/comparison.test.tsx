@@ -499,6 +499,16 @@ describe("review evidence hierarchy", () => {
     expect(html).not.toContain("Outgoing connector calls");
   });
 
+  it("says the comparison is loading, not unpublished, while the call ledger is on its way", () => {
+    const address = { kind: "call" as const, correlation: "request-a", boundary: "km", operation: "call_encryption_service", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 };
+    const d = delta([{ ...deltaRow("unused"), address }]);
+    const loading = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" callsLoading /></MemoryRouter>);
+    expect(loading).toContain("loading the comparison");
+    expect(loading).not.toContain("not published");
+    const loaded = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
+    expect(loaded).toContain("not published at this exact address");
+  });
+
   it("keeps ledger-published exact node anchors navigable when the optional execution graph is missing", () => {
     const c = call({ recorded: { span_path: "request>config", graph_node_id: 7 }, observed: { span_path: "request>config", graph_node_id: 12 } });
     const request = buildSpine([c], undefined, []).cases.find((entry) => entry.caseId === "request-a")!;

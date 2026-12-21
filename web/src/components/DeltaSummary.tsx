@@ -489,8 +489,10 @@ function CleanList({ reqs }: { reqs: Req[] }) {
   );
 }
 
-/** Every boundary uses the same published address; hosts are not connector identities. */
-export function BoundaryObservations({ d, calls, runId }: { d: Delta; calls: CallRecord[]; runId: string }) {
+/** Every boundary uses the same published address; hosts are not connector identities.
+ *  `callsLoading`: the call ledger is still on its way. Until it arrives every
+ *  row would say its comparison was not published, which is not yet known. */
+export function BoundaryObservations({ d, calls, runId, callsLoading = false }: { d: Delta; calls: CallRecord[]; runId: string; callsLoading?: boolean }) {
   const debug = useDebug();
   const all = d.rows.filter((row) => row.address.kind === "call");
   const specific = all.filter((row) => ["changed", "introduced"].includes(deltaFamily(row.bucket)));
@@ -508,7 +510,7 @@ export function BoundaryObservations({ d, calls, runId }: { d: Delta; calls: Cal
           <td><span className={`chip ${row.blocking ? "fail" : "muted"}`}>{row.blocking ? "blocking" : "informational"}</span><div className="hint">{deltaFamily(row.bucket)}</div></td>
           <td><code>{address.boundary} · {address.operation}</code><div className="hint">{address.span_path.split(">").slice(-2).join(" › ")}</div></td>
           <td className="mono" title={address.correlation}>{short(address.correlation)}</td>
-          <td>{call ? callComparisonText(call) : "Comparison details not published at this exact address."}<div className="hint">candidate against recording</div></td>
+          <td>{call ? callComparisonText(call) : callsLoading ? "loading the comparison…" : "Comparison details not published at this exact address."}<div className="hint">candidate against recording</div></td>
           <td><Link to={withDebug(href, debug)}>{exact ? "Open exact event →" : "Open request →"}</Link></td>
         </tr>;
       })}</tbody>
@@ -695,7 +697,7 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
           )}
           {mainRead.state === "pending" && prRead.state === "ok" && <p className="hint">loading main's responses…</p>}
           {calls.error && <p className="err">Boundary evidence could not be read: {String(calls.error)}. The published delta remains visible; exact event links are unavailable.</p>}
-          <BoundaryObservations d={d} calls={calls.data ?? []} runId={runId} />
+          <BoundaryObservations d={d} calls={calls.data ?? []} runId={runId} callsLoading={calls.isLoading} />
           {prRead.state === "ok" && reqs.length > 0 && (
             <>
               <p className="hint">{reqs.filter((r) => r.outcome === "same" || r.outcome === "clean").length} of {reqs.length} published responses have no PR-specific status or body delta. Boundary observations are counted separately above.</p>
