@@ -1617,8 +1617,12 @@ mod tests {
             ]
         );
         let all = kept.join("\n");
-        for secret in ["fake-pw-a", "fake-pw-b", "fake-tok-c"] {
-            assert!(!all.contains(secret), "{secret} leaked: {all}");
+        // The failure message names the fixture by position, never by value.
+        for (i, planted) in ["fake-pw-a", "fake-pw-b", "fake-tok-c"].iter().enumerate() {
+            assert!(
+                !all.contains(planted),
+                "planted value #{i} survived redaction"
+            );
         }
         assert_eq!(
             crash_headline(&kept),
