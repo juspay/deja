@@ -8,6 +8,7 @@ import { githubLinksOf } from "../lib/scope";
 import { ResultChip, VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
+import { RerunRun } from "../components/RerunRun";
 import UnifiedView, { revealExecution } from "../components/UnifiedView";
 import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
 import { AcknowledgeButton } from "../components/Acknowledgements";
@@ -65,6 +66,9 @@ function RunHeader({ run }: { run: RunRow }) {
         {/* Renders itself only while the run is still running, and stays to
             report what the kill removed once it is not. */}
         <KillRun run={run} />
+        {/* Renders itself only on a failed run the server offers to re-run,
+            or that has been re-run. */}
+        <RerunRun run={run} />
       </div>
       <dl className="rhead-facts">
         <div>
@@ -114,6 +118,14 @@ function RunHeader({ run }: { run: RunRow }) {
                 ? "strict · no active revision"
                 : `revision ${params.boundary_policy.revision_id}`}
               {" · "}{params.boundary_policy.digest.slice(0, 21)}…
+            </dd>
+          </div>
+        )}
+        {params?.rerun_of && (
+          <div>
+            <dt>re-run of</dt>
+            <dd className="mono">
+              <Link to={withDebug(`/r/${params.rerun_of}`, debug)}>{params.rerun_of}</Link>
             </dd>
           </div>
         )}
@@ -741,8 +753,13 @@ export default function ReportPage() {
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: () => api.run(runId),
-    refetchInterval: (q) =>
-      q.state.data && ["completed", "failed"].includes(q.state.data.state) ? false : 2000,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      if (!d || !["completed", "failed"].includes(d.state)) return 2000;
+      // A finished run still follows its re-run until that finishes too.
+      const rerun = d.rerun?.reruns[0];
+      return rerun && !["completed", "failed"].includes(rerun.state) ? 5000 : false;
+    },
   });
   const isReplay = run.data?.mode === "replay";
   const result = run.data ? resultOf(run.data) : null;

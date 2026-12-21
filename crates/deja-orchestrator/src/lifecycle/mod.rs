@@ -9470,6 +9470,7 @@ mod tests {
             spec: RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,
@@ -9548,6 +9549,7 @@ mod tests {
             spec: RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,
@@ -10331,6 +10333,7 @@ mod tests {
             spec: RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,
@@ -12324,6 +12327,7 @@ mod stage_timing {
             spec: RunSpec {
                 label: None,
                 github: None,
+                rerun_of: None,
                 delta_against: None,
                 boundary_policy: None,
                 purpose: None,

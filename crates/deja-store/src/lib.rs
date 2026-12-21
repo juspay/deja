@@ -64,6 +64,33 @@ pub struct RunRow {
     pub delta_verdict: Option<String>,
 }
 
+/// How a run ended, and nothing else: what deciding a re-run reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub run_id: String,
+    pub state: String,
+    pub failure: Option<serde_json::Value>,
+}
+
+impl RunOutcome {
+    /// The failure's message, or "" when there is none.
+    pub fn failure_message(&self) -> &str {
+        self.failure
+            .as_ref()
+            .and_then(|f| f.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    }
+}
+
+fn run_outcome_row(row: sqlx::postgres::PgRow) -> RunOutcome {
+    RunOutcome {
+        run_id: row.get(0),
+        state: row.get(1),
+        failure: row.get(2),
+    }
+}
+
 /// A run as the LIST renders it: every column except `scorecard`, plus the few
 /// scalars the list actually decides on out of it.
 ///
@@ -803,6 +830,38 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    /// A run's state and failure, without the scorecard `get_run` decodes.
+    pub async fn run_outcome(&self, run_id: &str) -> Result<Option<RunOutcome>, sqlx::Error> {
+        let row = sqlx::query("SELECT run_id, state, failure FROM replay_runs WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(run_outcome_row))
+    }
+
+    /// The newest `limit` runs whose `params.<field>` names `run_id`: the
+    /// candidates measured against a baseline (`delta_against`), or the
+    /// re-runs of a run (`rerun_of`). `field` is the caller's literal.
+    pub async fn runs_naming(
+        &self,
+        field: &'static str,
+        run_id: &str,
+        limit: i64,
+    ) -> Result<Vec<RunOutcome>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT run_id, state, failure FROM replay_runs
+             WHERE params ->> $1 = $2
+             ORDER BY created_at DESC
+             LIMIT $3",
+        )
+        .bind(field)
+        .bind(run_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(run_outcome_row).collect())
     }
 
     // -- continuous deployment -----------------------------------------------
@@ -2642,6 +2701,66 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
+    }
+
+    /// What a re-run decision reads: a baseline's candidates, a run's re-runs,
+    /// and how a run ended — by the JSON key the run's request names it under.
+    #[tokio::test]
+    async fn runs_naming_finds_a_baselines_candidates_and_a_runs_reruns() {
+        let Some(store) = store_under_test().await else {
+            eprintln!("skipped: DEJA_TEST_DB_URL is not set");
+            return;
+        };
+        let (base, cand, rerun) = (unique("base"), unique("cand"), unique("rerun"));
+        completed_run(&store, &cand, &base).await;
+        store
+            .insert_run(
+                &rerun,
+                "replay",
+                Some("rec-test"),
+                &serde_json::json!({ "kind": "prebuilt_image", "image": "test" }),
+                &serde_json::json!({ "mode": "replay", "rerun_of": cand }),
+                None,
+                "test",
+            )
+            .await
+            .unwrap();
+        let failure = serde_json::json!({ "message": "no Job found for run" });
+        store
+            .update_run_state(&rerun, "failed", Some(&failure))
+            .await
+            .unwrap();
+
+        let candidates = store.runs_naming("delta_against", &base, 5).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].run_id, cand);
+        assert_eq!(candidates[0].state, "completed");
+        let reruns = store.runs_naming("rerun_of", &cand, 5).await.unwrap();
+        assert_eq!(reruns.len(), 1);
+        assert_eq!(reruns[0].failure_message(), "no Job found for run");
+        assert!(store
+            .runs_naming("rerun_of", &base, 5)
+            .await
+            .unwrap()
+            .is_empty());
+        let outcome = store
+            .run_outcome(&rerun)
+            .await
+            .unwrap()
+            .expect("the run exists");
+        assert_eq!(
+            (outcome.state.as_str(), outcome.run_id.as_str()),
+            ("failed", rerun.as_str())
+        );
+        assert!(store
+            .run_outcome(&unique("absent"))
+            .await
+            .unwrap()
+            .is_none());
+
+        for id in [&cand, &rerun] {
+            remove(&store, id).await;
+        }
     }
 
     #[tokio::test]

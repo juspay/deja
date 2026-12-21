@@ -49,6 +49,21 @@ export type RunParams = {
   /** The pull request a PR or merge-queue run stands for. Absent on
    *  baselines, nightly and manual runs. */
   github?: GithubRef;
+  /** The failed run this one repeats, when it was created as a re-run. */
+  rerun_of?: string;
+};
+
+/** Whether a failed run can be re-run with its own parameters, decided by the
+ *  server (`GET /runs/{id}`); absent on runs that did not fail. */
+export type RerunOffer = {
+  eligible: boolean;
+  /** The infrastructure cause when eligible, else why not. */
+  why: string;
+  /** The runs a re-run repeats: a failed baseline comes with its candidate. */
+  baseline: string | null;
+  candidate: string | null;
+  /** Re-runs already made of this run, newest first. */
+  reruns: { run_id: string; state: string }[];
 };
 
 /** The request a row carries, or null when it predates the record.
@@ -83,6 +98,7 @@ export type RunRow = {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  rerun?: RerunOffer;
   live?: {
     status: string;
     stage: string | null;
@@ -664,6 +680,17 @@ export const api = {
       method: "POST",
       headers: { "X-Deja-Actor": who },
     });
+  },
+
+  /** Repeat a failed run with its own parameters; a failed baseline comes
+   *  with its candidate. `run_id` is the re-run of `id`. */
+  rerunRun: (id: string) => {
+    const who = actor();
+    if (!who) throw new Error("set your actor name first (top right)");
+    return request<{ run_id: string; runs: { run_id: string; rerun_of: string }[] }>(
+      `/api/v1/runs/${id}/rerun`,
+      { method: "POST", headers: { "X-Deja-Actor": who } },
+    );
   },
 };
 export type NoiseTarget =
