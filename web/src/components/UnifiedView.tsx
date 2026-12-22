@@ -1,3 +1,4 @@
+import { GraphSkeleton } from "./Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
@@ -1304,7 +1305,7 @@ export default function UnifiedView({
   };
 
   if (calls.isLoading || https.isLoading || graph.isLoading)
-    return <p className="hint">loading execution…</p>;
+    return <GraphSkeleton />;
   if (evidence.blocking) return <p className="err">{evidence.blocking}</p>;
   const selectionUnavailable = caseUnavailable
     ? <p className="err">The requested case {caseId} is not present in this run's published evidence. Showing another request for browsing; it is not the addressed evidence.</p>

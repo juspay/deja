@@ -1,3 +1,4 @@
+import { VerdictSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
@@ -283,7 +284,7 @@ export default function DeltaPage() {
       {!against && (
         <div className="delta-unavailable">Pick the run to measure against: main at the merge-base, or any other run of this tape.</div>
       )}
-      {against && delta.isLoading && <p className="hint">comparing…</p>}
+      {against && delta.isLoading && <VerdictSkeleton label="Comparing the two runs" />}
       {against && delta.error && <p className="err">{String(delta.error)}</p>}
       {unavailable && (
         <div className="delta-unavailable">

@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { PageSkeleton } from "../components/Skeleton";
 
 export default function AuditPage() {
   const audit = useQuery({ queryKey: ["audit"], queryFn: api.audit });
 
-  if (audit.isLoading) return <p className="hint">loading…</p>;
+  if (audit.isLoading) return <PageSkeleton />;
   if (audit.error) return <p className="err">{String(audit.error)}</p>;
 
   return (

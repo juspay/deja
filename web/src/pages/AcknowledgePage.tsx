@@ -1,3 +1,4 @@
+import { LoadingLine, PageSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
@@ -59,7 +60,7 @@ export default function AcknowledgePage() {
     </div>
   );
   const unavailable = deltaUnavailable(delta.data);
-  if (run.isLoading || acks.isLoading || (against && delta.isLoading)) return <>{crumbs}<p className="hint">loading…</p></>;
+  if (run.isLoading || acks.isLoading || (against && delta.isLoading)) return <>{crumbs}<PageSkeleton /></>;
   if (run.error) return <>{crumbs}<p className="err">{String(run.error)}</p></>;
   if (!against) return <>{crumbs}<div className="delta-unavailable">This run was not measured against main, so there is nothing to acknowledge.</div></>;
   if (delta.error) return <>{crumbs}<p className="err">The delta could not be read: {String((delta.error as Error).message)}</p></>;
@@ -317,7 +318,7 @@ function Example({ g, runId, against }: { g: Group; runId: string; against: stri
     <div className="ack-example">
       <div className="t">example of {g.rows.length} blocking observations across {requestsOf([g])} requests · <span className="mono">{r.address.correlation}</span></div>
       {r.address.kind === "call" ? <>
-        {candidate.isLoading || baseline.isLoading ? <p className="hint">Loading captured call evidence…</p> : <>
+        {candidate.isLoading || baseline.isLoading ? <LoadingLine>Reading the captured call</LoadingLine> : <>
           {(candidate.error || baseline.error) && <p className="hint">Some captured evidence could not be read. The published delta is unchanged.</p>}
           <details>
             <summary>Inspect captured values for this observation</summary>

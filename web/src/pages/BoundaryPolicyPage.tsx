@@ -1,3 +1,4 @@
+import { PageSkeleton } from "../components/Skeleton";
 import React from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -131,10 +132,10 @@ export default function BoundaryPolicyPage() {
     setMessage("");
   };
 
-  if (me.isLoading || systems.isLoading) return <p className="hint">Loading…</p>;
+  if (me.isLoading || systems.isLoading) return <PageSkeleton />;
   if (!allowed) return <><h1>Boundary noise policy</h1><p className="err">Maintainer sign-in is required.</p></>;
   if (!systems.all.some((item) => item.name === system)) return <><h1>Boundary noise policy</h1><p className="err">Unknown system.</p></>;
-  if (policy.isLoading) return <p className="hint">Loading policy…</p>;
+  if (policy.isLoading) return <PageSkeleton />;
   if (policy.error) return <><h1>Boundary noise policy</h1><p className="err">{String(policy.error)}</p></>;
   const runOptions = (runs.data ?? []).filter((run) => run.mode === "replay"
     && (run.params.system_under_test ?? systems.defaultSystem?.name) === system);

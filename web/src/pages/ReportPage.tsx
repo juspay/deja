@@ -1,21 +1,24 @@
+import { Bar, LoadingLine, ReportSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, ChangeReach } from "../lib/api";
+import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, deltaUnavailable, ChangeReach } from "../lib/api";
 import { baselineContext, baselinePollMs, candidateRef, resultOf, RunResult } from "../lib/result";
 import { stageElapsedMs, useDebug, withDebug } from "../lib/debug";
 import { githubLinksOf } from "../lib/scope";
-import { ResultChip, VerdictBanner } from "../components/Result";
+import { VerdictBanner } from "../components/Result";
 import { ConfidenceBadge, ConfidenceLadder, overallConfidence } from "../components/Confidence";
 import { KillRun } from "../components/KillRun";
 import { RerunRun } from "../components/RerunRun";
 import UnifiedView, { revealExecution } from "../components/UnifiedView";
-import { BaselineNote, DeltaPanel } from "../components/DeltaSummary";
+import { BaselineNote, ComparisonNumbers } from "../components/DeltaSummary";
+import { AlreadyOnMain, Fold, PrImpact, useChangeCoverage } from "../components/PrReport";
+import { reachLine, titleOf } from "../lib/prReport";
 import { AcknowledgeButton } from "../components/Acknowledgements";
 import { CorrelationOutcome } from "../components/Comparison";
 import { Side, transportFailure } from "../lib/spine";
 import { emptyFindingsText, evidenceOf } from "../lib/evidence";
-import { callComparisonText, responseFinding } from "../lib/comparison";
+import { callComparisonText, deltaReviewCounts, responseFinding } from "../lib/comparison";
 
 /* ---------------------------------------------------------------- header --- */
 
@@ -24,7 +27,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
   return (
     <button
       type="button"
-      className="btn"
+      className="linkish"
       onClick={() => {
         void navigator.clipboard.writeText(text).then(() => {
           setCopied(true);
@@ -32,7 +35,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
         });
       }}
     >
-      {copied ? "copied" : label}
+      {copied ? "Copied" : label}
     </button>
   );
 }
@@ -45,9 +48,42 @@ function took(run: RunRow): string | null {
 
 function RunHeader({ run }: { run: RunRow }) {
   const debug = useDebug();
-  const cand = candidateRef(run);
   const params = runParams(run);
   const gh = githubLinksOf(run);
+  const { title, queue } = titleOf(run);
+  const baseline = params?.purpose === "baseline";
+  const when = new Date(run.created_at);
+  return (
+    <div className="rhead">
+      <div className="rhead-top">
+        <h1>{title}</h1>
+        <div className="rhead-actions">
+          <AcknowledgeButton run={run} />
+          {/* Renders itself only while the run is still running, and stays to
+              report what the kill removed once it is not. */}
+          <KillRun run={run} />
+          {/* Renders itself only on a failed run the server offers to re-run,
+              or that has been re-run. */}
+          <RerunRun run={run} />
+        </div>
+      </div>
+      <div className="rhead-sub">
+        {baseline && <span>Baseline run</span>}
+        {gh.pr && !baseline && <span>{queue && "Merge queue, "}<a href={gh.pr.href} target="_blank" rel="noreferrer">{gh.pr.label}</a>{gh.commit && <> at <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer">{gh.commit.label}</a></>}</span>}
+        {gh.commit && (!gh.pr || baseline) && <span>commit <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer">{gh.commit.label}</a></span>}
+        {params?.delta_against && <span>compared with <Link to={withDebug(`/r/${params.delta_against}`, debug)} title={params.delta_against}>main's run</Link></span>}
+        <span title={when.toISOString()}>{when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</span>
+        <CopyButton text={`${window.location.origin}/r/${run.run_id}`} label="Copy link" />
+      </div>
+    </div>
+  );
+}
+
+/** Everything that identifies the run, for whoever has to look it up. */
+function RunFacts({ run }: { run: RunRow }) {
+  const debug = useDebug();
+  const cand = candidateRef(run);
+  const params = runParams(run);
   // What was SCORED, else what was ASKED FOR. The scorecard's scope is the
   // stronger claim (it names the cases the verdict judged), but a run that
   // never scored still knows what it was scoped to, because the request is on
@@ -58,39 +94,15 @@ function RunHeader({ run }: { run: RunRow }) {
   const wholeSession = !scope && params !== null;
   const dur = took(run);
   return (
-    <div className="rhead">
-      <div className="rhead-top">
-        <code className="rhead-id">{run.run_id}</code>
-        <CopyButton text={`${window.location.origin}/r/${run.run_id}`} label="copy link" />
-        <AcknowledgeButton run={run} />
-        {/* Renders itself only while the run is still running, and stays to
-            report what the kill removed once it is not. */}
-        <KillRun run={run} />
-        {/* Renders itself only on a failed run the server offers to re-run,
-            or that has been re-run. */}
-        <RerunRun run={run} />
-      </div>
       <dl className="rhead-facts">
+        <div>
+          <dt>run</dt>
+          <dd className="mono">{run.run_id}</dd>
+        </div>
         <div>
           <dt>candidate</dt>
           <dd className="mono" title={cand.full}>{cand.label}</dd>
         </div>
-        {(gh.pr || gh.commit) && (
-          <div>
-            <dt>{params?.purpose === "baseline" || !gh.pr ? "commit" : "pull request"}</dt>
-            <dd>
-              {gh.pr && params?.purpose !== "baseline" && <a href={gh.pr.href} target="_blank" rel="noreferrer" title={params?.label}>{gh.pr.label}</a>}
-              {gh.pr && params?.purpose !== "baseline" && gh.commit && " @ "}
-              {gh.commit && <a className="mono" href={gh.commit.href} target="_blank" rel="noreferrer" title="head commit">{gh.commit.label}</a>}
-            </dd>
-          </div>
-        )}
-        {params?.delta_against && (
-          <div>
-            <dt>baseline</dt>
-            <dd><Link to={withDebug(`/r/${params.delta_against}`, debug)} title={params.delta_against}>main's run</Link></dd>
-          </div>
-        )}
         <div>
           <dt>recording</dt>
           <dd className="mono">{run.recording_id ?? "—"}</dd>
@@ -138,7 +150,6 @@ function RunHeader({ run }: { run: RunRow }) {
           </dd>
         </div>
       </dl>
-    </div>
   );
 }
 
@@ -436,12 +447,8 @@ const REACH_LABEL: Record<ChangeReach, string> = {
  * that traffic reached. A caveat here never changes the verdict above it.
  */
 function ChangeReachPanel({ run }: { run: RunRow }) {
-  const q = useQuery({
-    queryKey: ["change-coverage", run.run_id],
-    queryFn: () => api.changeCoverage(run.run_id),
-    staleTime: Infinity,
-  });
-  if (q.isLoading) return <p className="hint">assessing what this candidate changed…</p>;
+  const q = useChangeCoverage(run.run_id);
+  if (q.isLoading) return <LoadingLine>Checking which of the changed code ran</LoadingLine>;
   if (q.error) return <p className="err">Changed-code coverage could not be read: {String(q.error)}. Its execution is unproven.</p>;
   const d = q.data;
   if (!d) return <p className="hint">Changed-code coverage is not available; its execution is unproven.</p>;
@@ -717,10 +724,9 @@ function BaselineContextLine({ run }: { run: RunRow }) {
 /**
  * THE REPORT. `/r/:runId` — the shareable link.
  *
- * It opens on a summary, not a tab bar: result, then what the result rests on,
- * then the ranked findings, then the evidence. Everything a reader needs to
- * decide whether to trust the verdict is above the first fold; nothing they need
- * is behind `?debug=1`, which only adds raw sources.
+ * A pull request's run opens on what it changed compared with main; any other
+ * run, and one that never finished, opens on its own result. The evidence and
+ * how it was checked follow in folds. `?debug=1` only adds raw sources.
  */
 export function RecordingFidelity({ run, result, paired }: { run: RunRow; result: RunResult; paired: boolean }) {
   const content = <><VerdictBanner result={result} /><Counters run={run} /></>;
@@ -729,11 +735,10 @@ export function RecordingFidelity({ run, result, paired }: { run: RunRow; result
   }
   const summary = run.scorecard?.summary;
   return (
-    <details className="delta-box recording-fidelity">
-      <summary className="head">
-        <span className="t">Recording fidelity</span>
-        <ResultChip result={result} />
-        <span className="c">{summary?.matched_correlations} / {summary?.total_correlations} requests reproduced · separate from PR impact</span>
+    <details className="rp-fold">
+      <summary>
+        This PR against the recording
+        <span className="note">{summary?.matched_correlations} of {summary?.total_correlations} requests match it · main is not taken into account</span>
       </summary>
       <div className="body">{content}</div>
     </details>
@@ -784,7 +789,9 @@ export default function ReportPage() {
     queryFn: () => api.delta(runId, against),
     enabled: !!against,
   });
-  const prDelta = delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
+  const prDelta = !delta.error && delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
+
+  const coverage = useChangeCoverage(runId, isReplay && scored && !!against);
 
   const evidence = React.useMemo(
     () =>
@@ -820,25 +827,42 @@ export default function ReportPage() {
     [setParams],
   );
 
-  if (run.isLoading) return <p className="hint">loading…</p>;
+  const crumb = (
+    <div className="crumb">
+      <Link to={withDebug(returnTo, debug)}>Runs</Link> <span>/</span>{" "}
+      <span className="hint">report</span>
+    </div>
+  );
+  if (!run.data && !run.error) return <div className="report skel-report">{crumb}<ReportSkeleton /></div>;
   if (run.error || !run.data || !result) return <p className="err">{String(run.error)}</p>;
   const r = run.data;
+  const driven = r.scorecard?.summary.total_correlations;
+  const changedRequests = prDelta ? deltaReviewCounts(prDelta).affectedRequests : 0;
+  const graphNote = `${changedRequests ? `${changedRequests} changed, ` : ""}${driven ?? "no"} in total`;
+  const reach = against ? reachLine(coverage.data, coverage.error) : null;
+  const checkedNote = reach?.items ? reach.text || reach.lead : "recording, matching, counts";
+  // A failed run produced no evidence, so neither a scorecard nor a delta it left behind may speak for it.
+  const comparing = !!against && scored && isReplay && result.state !== "NO_VERDICT";
+  // With no comparison to lead with, the run's own result is what there is to say. One still
+  // being prepared will replace it, unless the scorer could not judge the run at all.
+  const none = deltaUnavailable(delta.data);
+  const ownResult = !comparing || !!delta.error || (!!none && (!none.pending || result.state === "INCONCLUSIVE"));
+  const findingsNote = evidence.blocking
+    ? "could not be read"
+    : evidence.pending
+    ? "still reading"
+    : `${evidence.complete ? "" : "at least "}${findings.length} findings, before main is taken into account`;
 
   return (
-    <>
-      <div className="crumb">
-        <Link to={withDebug(returnTo, debug)}>Runs</Link> <span>/</span>{" "}
-        <span className="hint">report</span>
-      </div>
-
+    <div className="report">
+      {crumb}
       <RunHeader run={r} />
       {runParams(r)?.purpose === "baseline" && <BaselineNote run={r.run_id} label={runParams(r)?.label} />}
-      {isReplay && scored && runParams(r)?.delta_against && (
-        <DeltaPanel runId={r.run_id} against={runParams(r)?.delta_against ?? ""} />
-      )}
-      <RecordingFidelity run={r} result={result} paired={!!runParams(r)?.delta_against} />
+      {comparing && <PrImpact run={r} against={against} />}
+      {ownResult && <RecordingFidelity run={r} result={result} paired={false} />}
       <BaselineContextLine run={r} />
-      {isReplay && scored && !runParams(r)?.delta_against && (
+      {!(isReplay && scored) && <Fold title="Run details"><RunFacts run={r} /></Fold>}
+      {isReplay && scored && !against && (
         <p className="hint delta-link">
           This verdict is against the tape.{" "}
           <Link to={withDebug(`/r/${r.run_id}/delta`, debug)}>
@@ -848,57 +872,13 @@ export default function ReportPage() {
       )}
 
       {isReplay && scored && (
-        <>
-          {/* On a pull request run the question is PR impact, above; what
-              follows is supporting evidence, one line each until opened. A
-              run with no baseline has no PR impact, so its evidence is open. */}
-          <details className="delta-box report-fold" open={!runParams(r)?.delta_against}>
-            <summary className="head"><span className="t">Coverage and confidence</span><span className="c">scope, matching and changed-code reach</span></summary>
-            <div className="body">
-              <TrustStrip run={r} />
-              <ChangeReachPanel run={r} />
-            </div>
-          </details>
-
-          <details className="delta-box report-fold">
-            <summary className="head"><span className="t">Recording comparison diagnostics</span><span className="c">findings, requests and boundaries against the recording</span></summary>
-            <div className="body">
-            <h3>Findings against the recording</h3>
-            {evidence.notes.map((note) => (
-              <p className="err" key={note}>
-                {note}
-              </p>
-            ))}
-            {evidence.blocking ? (
-              <p className="err">{evidence.blocking}</p>
-            ) : (
-              <FindingList
-                findings={findings}
-                onOpen={openFinding}
-                emptyText={emptyFindingsText(evidence)}
-              />
-            )}
-            <h3>Per request</h3>
-            <CorrelationTable run={r} />
-            <h3>Per boundary</h3>
-            <BoundaryTable run={r} />
-            <h3>Resolution confidence</h3>
-            <div className="panel">
-              <ConfidenceLadder byRank={r.scorecard?.summary.resolved_by_rank ?? {}} />
-              <p className="hint" style={{ marginTop: "var(--s3)" }}>
-                Confidence is the weakest address rank a match relied on. CERTAIN/HIGH are
-                version-independent; UNMATCHED (positional) survived on ordering alone.
-              </p>
-            </div>
-            </div>
-          </details>
-
+        <div className="rp-folds">
           {/* ONE VIEW. The execution graph and the response/side-effect diff
               were two tabs answering halves of the same question — "where did
               this go wrong" and "what exactly changed there". They are one
               tree with one detail panel now. */}
-          <details className="delta-box report-fold" id="execution" open={!runParams(r)?.delta_against || searchParams.has("case")}>
-            <summary className="head"><span className="t">Requests and call graph</span><span className="c">recorded against replayed, one request at a time</span></summary>
+          <details className="rp-fold" id="execution" open={!against || searchParams.has("case")}>
+            <summary>Requests and call graph<span className="note">{graphNote}</span></summary>
             <div className="body">
               <UnifiedView
                 runId={runId}
@@ -911,7 +891,47 @@ export default function ReportPage() {
               />
             </div>
           </details>
-        </>
+          {prDelta && <AlreadyOnMain d={prDelta} runId={r.run_id} against={against} />}
+          <Fold id="checked" title="How this was checked" note={against && coverage.isPending ? <Bar w={180} /> : checkedNote} open={!against}>
+            <h3>This run</h3>
+            <RunFacts run={r} />
+            <h3>Did the changed code run?</h3>
+            <ChangeReachPanel run={r} />
+            <h3>What the comparison rests on</h3>
+            <TrustStrip run={r} />
+            {prDelta && (
+              <Fold title="The comparison with main, in numbers">
+                <ComparisonNumbers d={prDelta} runId={r.run_id} against={against} />
+              </Fold>
+            )}
+            {!ownResult && <RecordingFidelity run={r} result={result} paired />}
+            <Fold title="Every finding against the recording" note={findingsNote}>
+              {evidence.notes.map((note) => (
+                <p className="err" key={note}>
+                  {note}
+                </p>
+              ))}
+              {evidence.blocking ? (
+                <p className="err">{evidence.blocking}</p>
+              ) : (
+                <FindingList
+                  findings={findings}
+                  onOpen={openFinding}
+                  emptyText={emptyFindingsText(evidence)}
+                />
+              )}
+            </Fold>
+            <Fold title="Per request"><CorrelationTable run={r} /></Fold>
+            <Fold title="Per boundary"><BoundaryTable run={r} /></Fold>
+            <Fold title="How calls were matched to the recording">
+              <ConfidenceLadder byRank={r.scorecard?.summary.resolved_by_rank ?? {}} />
+              <p className="hint">
+                Confidence is the weakest address rank a match relied on. CERTAIN/HIGH are
+                version-independent; UNMATCHED (positional) survived on ordering alone.
+              </p>
+            </Fold>
+          </Fold>
+        </div>
       )}
 
       {isReplay && !scored && (
@@ -929,6 +949,6 @@ export default function ReportPage() {
           (<code>?debug=1</code>).
         </p>
       )}
-    </>
+    </div>
   );
 }

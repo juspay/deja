@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { CallRecord, Delta, DeltaRow, HttpBodyClassification, HttpComparison, HttpDiff, RunRow, Scorecard } from "./api";
 import { acceptedBodyReasons, callComparisonText, deltaRequestCounts, deltaReviewCounts, httpJudgment, joinDeltaResponses, responseFinding, responseMark, SAME_AS_RECORDING } from "./comparison";
 import { CallComparison, CorrelationOutcome, ResponseEvidence } from "../components/Comparison";
-import { BoundaryObservations, FieldTable, Headline, SideCell, sharedParent } from "../components/DeltaSummary";
+import { FieldTable, SideCell, sharedParent } from "../components/DeltaSummary";
+import { ChangedCall, VerdictCard } from "../components/PrReport";
+import { callGroups, indexCalls } from "./prReport";
 import { groupCharged } from "./acknowledge";
 import { buildSpine } from "./spine";
 import { failureLead, resultOf } from "./result";
@@ -325,11 +327,9 @@ describe("delta joins published comparison addresses", () => {
   it.each(["resolved", "introduced"] as const)("does not describe a passing %s delta as exact tape agreement", (bucket) => {
     const row: DeltaRow = { ...deltaRow("$.total", bucket), blocking: bucket === "resolved", m: bucket === "resolved" ? { hash: "main" } : "tape", y: bucket === "resolved" ? "tape" : { hash: "candidate" } };
     const d = delta([row], { verdict: { pass: true, introduced: 0, changed: 0, inherited: 0, resolved: bucket === "resolved" ? 1 : 0, reason: "no new blocking difference" } });
-    const html = renderToStaticMarkup(<Headline d={d} />);
-    expect(html).toContain("The delta attributes no new blocking difference to this PR.");
-    expect(html).not.toContain("Every one");
-    expect(html).not.toContain("differ the same way on main");
-    if (bucket === "resolved") expect(html).toContain("Main has findings relative to the recording on 1 request.");
+    const html = renderToStaticMarkup(<VerdictCard d={d} reach={null} />);
+    expect(html).not.toContain("behaves the same");
+    expect(html).toContain(bucket === "resolved" ? "it matches the recording again where main doesn" : "It does differ from main in 1 response");
   });
 
   it("uses classified residue values at the backend address rather than a raw positional path", () => {
@@ -473,53 +473,68 @@ describe("review evidence hierarchy", () => {
     const rows = [deltaRow("$.metadata", "introduced"), deltaRow("$.webhook"), deltaRow("$.key"), { ...deltaRow("$.insert"), blocking: false }, ...Array.from({ length: 93 }, (_, i) => deltaRow(`$.shared${i}`, "inherited"))];
     const d = delta(rows);
     expect(deltaReviewCounts(d)).toEqual({ blocking: 3, informational: 1, affectedRequests: 1, blockingRequests: 1, shared: 93 });
-    const html = renderToStaticMarkup(<Headline d={d} />);
-    expect(html).toContain("review required");
-    expect(html).toContain("<b>3</b> blocking");
-    expect(html).toContain("<b>1</b> informational");
-    expect(html).not.toContain("decides the check");
+    const html = renderToStaticMarkup(<VerdictCard d={d} reach={null} />);
+    expect(html).toContain("rp-verdict review");
+    expect(html).toContain("This PR changes 1 response, on 1 of 1 request");
   });
 
   it("says a delta whose blocking changes are all acknowledged is accepted, not under review", () => {
     const d = delta([deltaRow("$.metadata", "introduced")]);
     d.verdict = { ...d.verdict, effective: "acknowledged" };
-    const html = renderToStaticMarkup(<Headline d={d} />);
-    expect(html).toContain("all acknowledged");
-    expect(html).toContain("tone-good");
-    expect(html).not.toContain("review required");
+    const html = renderToStaticMarkup(<VerdictCard d={d} reach={null} />);
+    expect(html).toContain("rp-verdict accepted");
+    expect(html).toContain("Every change is acknowledged as intended.");
   });
 
   it.each([0, 1])("does not present an empty or inconclusive comparison as a clean PR impact", (total) => {
     const d = delta([], { covered_correlations: total, verdict: { pass: true, changed: 0, introduced: 0, inherited: 0, resolved: 0, reason: "no difference" } });
     if (total) d.sides.m.tape_verdict = { pass: false, inconclusive: true, reason: "insufficient evidence" };
-    const html = renderToStaticMarkup(<Headline d={d} />);
-    expect(html).toContain("comparison inconclusive");
-    expect(html).not.toContain("tone-good");
-    expect(html).not.toContain("no new blocking difference");
+    const html = renderToStaticMarkup(<VerdictCard d={d} reach={null} />);
+    expect(html).toContain("rp-verdict unknown");
+    expect(html).toContain("say for sure what the PR changed");
   });
 
   it("uses generic boundary names and exact event links rather than inventing a connector", () => {
     const address = { kind: "call" as const, correlation: "request-a", boundary: "Superposition", operation: "get", span_path: "request>config", recorded_event: 12, occurrence: 0 };
     const c = call({ boundary: "Superposition", method_name: "get", source_event_global_sequence: 12, recorded: { span_path: address.span_path, graph_node_id: 5 }, observed: { span_path: address.span_path, graph_node_id: 10 }, comparison: { version: 1, subject: "arguments", verdict: { kind: "diverged" } } });
-    const d = delta([{ ...deltaRow("unused"), address }]);
-    const html = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[c]} runId="candidate" /></MemoryRouter>);
-    expect(html).toContain("Superposition");
-    expect(html).toContain("Arguments differ under the scorer");
+    const [g] = callGroups([{ ...deltaRow("unused"), address, m: "tape" }]);
+    const html = renderToStaticMarkup(<MemoryRouter><ChangedCall g={g} prCalls={indexCalls([c])} mainCalls={undefined} runId="candidate" loading={false} mixed={false} /></MemoryRouter>);
+    expect(html).toContain("Superposition · get");
     expect(html).toContain("case=request-a&amp;node=10&amp;side=rep");
-    expect(html).not.toContain("Outgoing connector calls");
   });
 
-  it("says the comparison is loading, not unpublished, while the call ledger is on its way", () => {
+  it("says it is still reading, not that nothing can be shown, while the calls are on their way", () => {
     const address = { kind: "call" as const, correlation: "request-a", boundary: "km", operation: "call_encryption_service", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 };
-    const d = delta([{ ...deltaRow("unused"), address }]);
-    const loading = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" callsLoading /></MemoryRouter>);
-    expect(loading).toContain("loading the comparison");
-    expect(loading).not.toContain("not published");
-    const loaded = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
-    expect(loaded).toContain("not published at this exact address");
+    const [g] = callGroups([{ ...deltaRow("unused"), address }]);
+    const show = (loading: boolean, mainError?: string) => renderToStaticMarkup(<MemoryRouter><ChangedCall g={g} prCalls={indexCalls([])} mainCalls={undefined} runId="candidate" loading={loading} mainError={mainError} mixed={false} /></MemoryRouter>);
+    expect(show(true)).toContain("Reading what differs");
+    expect(show(true)).not.toContain("field by field");
+    expect(show(false)).toContain("be shown field by field");
+    expect(show(false, "404")).toContain("calls could not be read");
   });
 
-  it("groups the PR's boundary changes into shapes, the same count the acknowledge page uses", () => {
+  it("says when a change is on only some requests, and which calls don't block", () => {
+    const at = (correlation: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: "encrypt", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 });
+    const c = (id: string, over: object) => call({ correlation_id: id, boundary: "km", method_name: "encrypt", source_event_global_sequence: 12, recorded: { span_path: "request>encrypt", args: { k: 1 } }, observed: { span_path: "request>encrypt", args: { k: 2, ...over } } });
+    const show = (blocking: boolean) => {
+      const [g] = callGroups(["a", "b"].map((id) => ({ ...deltaRow("unused"), address: at(id), m: "tape" as const, blocking })));
+      return renderToStaticMarkup(<MemoryRouter><ChangedCall g={g} prCalls={indexCalls([c("a", { x: null }), c("b", {})])} mainCalls={undefined} runId="candidate" loading={false} mixed /></MemoryRouter>);
+    };
+    expect(show(true)).toContain('+ x: null<span class="on"> on 1 request</span>');
+    expect(show(true)).toMatch(/Differs: k<|differs: k</);
+    expect(show(true)).not.toContain("block</span>");
+    expect(show(false)).toContain("block</span>");
+  });
+
+  it("says whether the changed code ran only beside a verdict that leaves nothing to review", () => {
+    const reach = { warn: true, lead: "Some of the changed code never ran.", text: "", items: true };
+    const card = (d: Delta) => renderToStaticMarkup(<VerdictCard d={d} reach={reach} />);
+    const verdict = { ...delta([]).verdict, pass: true };
+    expect(card(delta([], { verdict }))).toContain("never ran");
+    expect(card(delta([deltaRow("$.a")]))).not.toContain("never ran");
+  });
+
+  it("groups the PR's changed calls by call and place", () => {
     const at = (correlation: string, op: string, path: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: op, span_path: path, recorded_event: 1, occurrence: 0 });
     const encrypt = "HTTP request>ROOT_SPAN>payments_confirm>create_event>crypto_operation>encrypt_via_api";
     const send = "HTTP request>ROOT_SPAN>payments_confirm>create_event>trigger_webhook>send_request";
@@ -529,16 +544,9 @@ describe("review evidence hierarchy", () => {
       { ...deltaRow("unused", "introduced"), address: at("request-a", "send_request", send) },
     ];
     const d = delta(rows);
-    const html = renderToStaticMarkup(<MemoryRouter><BoundaryObservations d={d} calls={[]} runId="candidate" /></MemoryRouter>);
-    expect(html.match(/<details class="shape"/g)).toHaveLength(2);
     expect(groupCharged(d)).toHaveLength(2);
-    expect(html).toContain("2 boundary shapes (2 blocking) · 3 observations in 2 requests");
-    // Each shape's own row: request a's encrypt and request b's encrypt are one shape of 2 requests.
-    expect(html).toMatch(/<span class="n">2 requests<\/span>/);
-    expect(html).toMatch(/<span class="n">1 request<\/span>/);
-    expect(html).toContain("blocking · ");
+    expect(callGroups(d.rows).map((g) => [g.operation, g.requests.length])).toEqual([["call_encryption_service", 2], ["send_request", 1]]);
     // Where they are, by the span they share; never a cause.
-    expect(html).toContain("All 2 shapes are under");
     expect(sharedParent(rows)?.label).toBe("create_event");
   });
 
@@ -656,7 +664,7 @@ describe("review evidence hierarchy", () => {
     const run = { run_id: "candidate", state: "completed", mode: "replay", params: {}, scorecard: scorecard([], { summary: { total_correlations: 11, matched_correlations: 0, http_status_mismatches: 0, http_body_mismatches: 0, side_effect_divergences: 3, resolved_by_rank: {} }, verdict: { pass: false, inconclusive: false, reason: "recording drift" } }) } as RunRow;
     const html = renderToStaticMarkup(<RecordingFidelity run={run} result={resultOf(run)} paired />);
     expect(html).toContain("<details");
-    expect(html).toContain("0 / 11 requests reproduced");
+    expect(html).toContain("0 of 11 requests match it");
     for (const guarded of [{ ...run, state: "failed", failure: { message: "candidate crashed" } }, { ...run, scorecard: scorecard([],{ summary: { ...run.scorecard!.summary, total_correlations: 0 } }) }]) {
       const guardedHtml = renderToStaticMarkup(<RecordingFidelity run={guarded} result={resultOf(guarded)} paired />);
       expect(guardedHtml).not.toContain("<details");

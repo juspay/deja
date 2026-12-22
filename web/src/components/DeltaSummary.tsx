@@ -1,24 +1,20 @@
+import { LoadingLine } from "./Skeleton";
 import React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
   api,
-  CallRecord,
   DeltaRow,
   Delta,
   DeltaFamily,
   DeltaSideInfo,
   RunRow,
   deltaFamily,
-  deltaUnavailable,
 } from "../lib/api";
 import { candidateRef } from "../lib/result";
-import { changeLabel } from "../lib/prOverlay";
 import { useDebug, withDebug } from "../lib/debug";
-import { comparedDiffs, pollPending, readState, sealLine } from "../lib/deltaPanel";
-import { AcknowledgeLine } from "./Acknowledgements";
-import { callAtAddress, callEvidenceHref, effectiveOf, shapeKey } from "../lib/acknowledge";
-import { callComparisonText, deltaRequestCounts, deltaReviewCounts, joinDeltaResponses, responseKey, SAME_AS_RECORDING, type DeltaOutcome as Outcome, type DeltaRequest as Req, type FieldSide } from "../lib/comparison";
+import { comparedDiffs, readState, sealLine } from "../lib/deltaPanel";
+import { deltaRequestCounts, deltaReviewCounts, joinDeltaResponses, responseKey, SAME_AS_RECORDING, type DeltaOutcome as Outcome, type DeltaRequest as Req, type FieldSide } from "../lib/comparison";
 
 /**
  * "Compared with main": what a pull request's run changed relative to main
@@ -45,7 +41,7 @@ export const OUTCOME_LABEL: Record<Outcome, string> = {
   clean: "all three agree",
 };
 
-const OUTCOME_ORDER: Outcome[] = ["conflict", "new", "restored", "same", "clean"];
+export const OUTCOME_ORDER: Outcome[] = ["conflict", "new", "restored", "same", "clean"];
 
 /** Kept for the standalone delta page. */
 export const FAMILY_MEANING: Record<DeltaFamily, string> = {
@@ -97,7 +93,7 @@ export function SideCell({ v, sameAsMain = false }: { v: FieldSide; sameAsMain?:
   );
 }
 
-function short(id: string) {
+export function short(id: string) {
   return id.length > 14 ? `…${id.slice(-12)}` : id;
 }
 
@@ -143,59 +139,6 @@ function counts(reqs: Req[]) {
   };
 }
 
-/** `children`: what is left to do about the verdict (the acknowledgement
- *  line), shown inside it so the page has one verdict, not two. */
-export function Headline({ d, children }: { d: Delta; children?: React.ReactNode }) {
-  const v = d.verdict;
-  const total = d.covered_correlations;
-  const { recVsMain, mainVsPr } = deltaRequestCounts(d);
-  const review = deltaReviewCounts(d);
-  const inconclusive = total === 0 || d.sides.m.tape_verdict?.inconclusive || d.sides.y.tape_verdict?.inconclusive;
-  // Acknowledging every blocking shape accepts the delta, so the chip must say so rather than "review required".
-  const acked = !v.pass && effectiveOf(d) === "acknowledged";
-  const tone = inconclusive ? "neutral" : v.pass || acked ? "good" : "bad";
-  const chip = inconclusive ? "comparison inconclusive" : v.pass ? "no new blocking difference" : acked ? "all acknowledged" : "review required";
-  const head = inconclusive
-    ? "The available evidence does not support a PR impact verdict."
-    : acked
-    ? `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations, and every blocking change is acknowledged.`
-    : v.pass
-    ? `The delta attributes no new blocking difference to this PR.${recVsMain > 0 ? ` Main has findings relative to the recording on ${recVsMain} request${recVsMain === 1 ? "" : "s"}.` : ""}`
-    : `${review.blockingRequests} request${review.blockingRequests === 1 ? " differs" : "s differ"} from baseline with blocking observations.`;
-  const sha = (run: string) => run.split("-")[2] ?? "";
-  return (
-    <div className={`delta-headline tone-${tone}`}>
-      <div className="txt">
-        <div><span className={`rchip ${tone}`}>{chip}</span></div>
-        <span className="h">{head}</span>
-        <details className="sub"><summary>Scorer explanation</summary>{v.reason}</details>
-        <span className="review-counts">
-          <b>{review.affectedRequests}</b> affected request{review.affectedRequests === 1 ? "" : "s"} · <b>{review.blocking}</b> blocking · <b>{review.informational}</b> informational · {review.shared} shared observations
-        </span>
-        {children}
-        <span className="fine">PR impact compares these two runs on the same recording. Recording fidelity and changed-code coverage are separate evidence. Repository CI decides which result it requires.</span>
-      </div>
-      <svg viewBox="0 0 400 120" role="img" aria-label={`recording to main: ${recVsMain} of ${total} differ; main to this PR: ${mainVsPr} of ${total} differ`}>
-        <rect x="8" y="30" width="110" height="60" rx="6" className="node rec" />
-        <text x="63" y="50" textAnchor="middle" className="lbl">recording</text>
-        <text x="63" y="72" textAnchor="middle" className="small">{(d.tape ?? "").slice(0, 14)}</text>
-        <rect x="145" y="30" width="110" height="60" rx="6" className="node" />
-        <text x="200" y="50" textAnchor="middle" className="lbl">main at</text>
-        <text x="200" y="72" textAnchor="middle" className="small">{sha(d.m_run)}</text>
-        <rect x="282" y="30" width="110" height="60" rx="6" className="node" />
-        <text x="337" y="50" textAnchor="middle" className="lbl">this PR</text>
-        <text x="337" y="72" textAnchor="middle" className="small">{sha(d.y_run)}</text>
-        <line x1="118" y1="60" x2="145" y2="60" className={recVsMain ? "link-diff" : "link-same"} />
-        <text x="131" y="24" textAnchor="middle" className={`mark ${recVsMain ? "diff" : "same"}`}>{recVsMain ? "≠" : "="}</text>
-        <text x="131" y="108" textAnchor="middle" className="small">{recVsMain} of {total}</text>
-        <line x1="255" y1="60" x2="282" y2="60" className={mainVsPr ? "link-diff" : "link-same"} />
-        <text x="268" y="24" textAnchor="middle" className={`mark ${mainVsPr ? "diff" : "same"}`}>{mainVsPr ? "≠" : "="}</text>
-        <text x="268" y="108" textAnchor="middle" className="small">{mainVsPr ? `${mainVsPr} of ${total}` : `${total} of ${total}`}</text>
-      </svg>
-    </div>
-  );
-}
-
 function Fold({ title, count, open, children }: { title: string; count?: string; open?: boolean; children: React.ReactNode }) {
   return (
     <details className="delta-box" open={open}>
@@ -217,7 +160,7 @@ function Matrix({ d, mainKnown }: { d: Delta; mainKnown: boolean }) {
   // null: main's response diffs are not known, so a count would be a guess
   const cell = (x: number | null, hot: boolean) =>
     x === null ? (
-      <td className="num" title="main's response diffs could not be read">—</td>
+      <td className="num" title="main's responses have not been read">—</td>
     ) : (
       <td className={`num ${x ? (hot ? "hot" : "") : "zero"}`}>{x}</td>
     );
@@ -447,7 +390,7 @@ const GROUP_TITLE: Record<Outcome, string> = {
   clean: "Responses with no published delta differences",
 };
 
-function OutcomeGroup({ outcome, reqs, runId, mainSha, open }: { outcome: Outcome; reqs: Req[]; runId: string; mainSha: string; open: boolean }) {
+export function OutcomeGroup({ outcome, reqs, runId, mainSha, open }: { outcome: Outcome; reqs: Req[]; runId: string; mainSha: string; open: boolean }) {
   if (reqs.length === 0) return null;
   const fields = reqs.reduce((a, r) => a + r.fields.length, 0);
   const patterns = new Set(reqs.map((r) => r.fields.map((f) => f.path).join("|")));
@@ -491,106 +434,6 @@ export function sharedParent(rows: DeltaRow[]): { label: string; full: string } 
   if (!name) return null;
   const via = [...new Set(all.map((p) => p.slice(0, p.lastIndexOf(name) + 1).join(" › ")))];
   return { label: name, full: via.join("\n") };
-}
-
-type Shape = { key: string; rows: DeltaRow[]; blocking: boolean; label: string };
-
-/** Rows that are the same change — same call at the same place, same lane
- *  hint — as one shape, blocking first, then the most requests first. */
-function shapesOf(rows: DeltaRow[]): Shape[] {
-  const by = new Map<string, Shape>();
-  for (const row of rows) {
-    const key = shapeKey(row);
-    // Named from what main and the PR did, not from the bucket: an
-    // "introduced" row is usually a call main made as recorded and the PR
-    // makes differently, which is not a new call.
-    const label = changeLabel(row);
-    const shape = by.get(key);
-    if (!shape) by.set(key, { key, rows: [row], blocking: row.blocking, label });
-    else {
-      shape.rows.push(row);
-      shape.blocking ||= row.blocking;
-      if (shape.label !== label) shape.label = "call changed";
-    }
-  }
-  return [...by.values()].sort((a, b) => Number(b.blocking) - Number(a.blocking) || b.rows.length - a.rows.length || a.key.localeCompare(b.key));
-}
-
-/** Every boundary uses the same published address; hosts are not connector identities.
- *  `callsLoading`: the call ledger is still on its way. Until it arrives every
- *  row would say its comparison was not published, which is not yet known. */
-export function BoundaryObservations({ d, calls, runId, callsLoading = false }: { d: Delta; calls: CallRecord[]; runId: string; callsLoading?: boolean }) {
-  const debug = useDebug();
-  const all = d.rows.filter((row) => row.address.kind === "call");
-  const specific = all.filter((row) => ["changed", "introduced"].includes(deltaFamily(row.bucket)));
-  const shared = all.filter((row) => !specific.includes(row));
-  const table = (rows: DeltaRow[], grouped = false) => (
-    <table className="boundary-observations">
-      <thead><tr>{!grouped && <><th>requirement</th><th>boundary · operation</th></>}<th>request</th><th>published comparison</th><th>evidence</th></tr></thead>
-      <tbody>{[...rows].sort((a, b) => Number(b.blocking) - Number(a.blocking)).map((row, index) => {
-        const address = row.address;
-        if (address.kind !== "call") return null;
-        const exact = callEvidenceHref(runId, address, calls);
-        const call = callAtAddress(address, calls);
-        const href = exact ?? `/r/${runId}?case=${encodeURIComponent(address.correlation)}`;
-        return <tr key={index}>
-          {!grouped && <>
-            <td><span className={`chip ${row.blocking ? "fail" : "muted"}`}>{row.blocking ? "blocking" : "informational"}</span><div className="hint">{deltaFamily(row.bucket)}</div></td>
-            <td><code>{address.boundary} · {address.operation}</code><div className="hint">{address.span_path.split(">").slice(-2).join(" › ")}</div></td>
-          </>}
-          <td className="mono" title={address.correlation}>{short(address.correlation)}</td>
-          <td>{call ? callComparisonText(call) : callsLoading ? "loading the comparison…" : "Comparison details not published at this exact address."}<div className="hint">candidate against recording</div></td>
-          <td><Link to={withDebug(href, debug)}>{exact ? "Open exact event →" : "Open request →"}</Link></td>
-        </tr>;
-      })}</tbody>
-    </table>
-  );
-  const shapes = shapesOf(specific);
-  const parent = sharedParent(specific);
-  const requests = new Set(specific.map((row) => row.address.correlation)).size;
-  const blockingShapes = shapes.filter((s) => s.blocking).length;
-  return <>
-    <Fold
-      title="Boundary changes introduced by this PR"
-      count={specific.length ? `${shapes.length} boundary shape${shapes.length === 1 ? "" : "s"} (${blockingShapes} blocking) · ${specific.length} observations in ${requests} request${requests === 1 ? "" : "s"}` : "none"}
-      open={specific.length > 0}
-    >
-      {parent && (
-        <p className="shape-parent">
-          All {shapes.length === 1 ? "of them are" : `${shapes.length} shapes are`} under <code title={parent.full}>{parent.label}</code>.
-        </p>
-      )}
-      {specific.length ? (
-        <div className="shapes">
-          {shapes.map((shape) => {
-            const first = shape.rows[0].address;
-            if (first.kind !== "call") return null;
-            const where = first.span_path.split(">").slice(-2).join(" › ");
-            const lane = shape.rows[0].lane;
-            const n = new Set(shape.rows.map((row) => row.address.correlation)).size;
-            return (
-              <details className="shape" key={shape.key}>
-                <summary>
-                  <span className="what">
-                    <code>{first.boundary} · {first.operation}</code>
-                    <span className="hint">{where} · {lane ? `${lane.connector} · ${lane.flow}` : "no connector call"}</span>
-                  </span>
-                  <span><span className={`chip ${shape.blocking ? "fail" : "muted"}`}>{shape.blocking ? "blocking" : "informational"} · {shape.label}</span></span>
-                  <span className="n">{n} request{n === 1 ? "" : "s"}</span>
-                </summary>
-                {table(shape.rows, true)}
-              </details>
-            );
-          })}
-        </div>
-      ) : <p className="hint">No introduced or changed boundary observations were published.</p>}
-      <p className="hint">Database, configuration, key management and network calls use the same comparison. A shape is one call at one place; its requests can reflect one change, and their order alone does not prove causality.</p>
-    </Fold>
-    {shared.length > 0 && <Fold title="Shared with main, or restored by this PR" count={`${shared.length} boundary observations shared with baseline or restored to the recording`}>
-      <p className="hint">Shared differences are not attributed to this PR; restored ones are where this PR is back on the recording. Both still matter when assessing recording fidelity.</p>
-      {table(shared)}
-    </Fold>}
-  </>;
 }
 
 // ---------------------------------------------------------------------------
@@ -693,25 +536,12 @@ export function Lanes({ d }: { d: Delta }) {
   );
 }
 
-/**
- * The panel on a pull request's report: everything above, on the run's own
- * baseline. Pending while a side is still being scored, polled only then.
- */
-export function DeltaPanel({ runId, against }: { runId: string; against: string }) {
-  const delta = useQuery({
-    queryKey: ["delta", runId, against],
-    queryFn: () => api.delta(runId, against),
-    refetchInterval: (q) => (pollPending(q.state.data, q.state.dataUpdateCount) ? 15000 : false),
-  });
-  const d = delta.data && !("unavailable" in delta.data) ? delta.data : null;
-  const unavailable = deltaUnavailable(delta.data);
+/** Both runs' responses, joined to the delta's response rows. */
+export function useResponses(d: Delta | null, runId: string, against: string) {
   const prRun = useQuery({ queryKey: ["run", runId], queryFn: () => api.run(runId) });
   const mainRun = useQuery({ queryKey: ["run", against], queryFn: () => api.run(against) });
-  const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: !!d });
   const prDiffs = useQuery({ queryKey: ["httpdiffs", runId], queryFn: () => api.httpDiffs(runId), enabled: !!d });
   const mainDiffs = useQuery({ queryKey: ["httpdiffs", against], queryFn: () => api.httpDiffs(against), enabled: !!d });
-  const prRead = readState({ data: prDiffs.data, error: prDiffs.error });
-  const mainRead = readState({ data: mainDiffs.data, error: mainDiffs.error });
   const reqs = React.useMemo(
     () =>
       d && prDiffs.data && !prDiffs.error
@@ -719,83 +549,45 @@ export function DeltaPanel({ runId, against }: { runId: string; against: string 
         : [],
     [d, prDiffs.data, prDiffs.error, mainDiffs.data, mainDiffs.error, prRun.data?.scorecard, mainRun.data?.scorecard],
   );
-  const deltaUpdates = useQueryClient().getQueryState(["delta", runId, against])?.dataUpdateCount ?? 0;
-  const stillPolling = pollPending(delta.data, deltaUpdates);
-  const mainSha = against.split("-")[2] ?? against;
+  return {
+    reqs,
+    mainRun: mainRun.data,
+    /** Main's commit as its run id carries it, else the id itself. */
+    mainSha: /^[0-9a-f]{7,40}$/.exec(against.split("-")[2] ?? "")?.[0] ?? against,
+    prRead: readState({ data: prDiffs.data, error: prDiffs.error }),
+    mainRead: readState({ data: mainDiffs.data, error: mainDiffs.error }),
+  };
+}
+
+/** The comparison with main in numbers, for a reader checking it: what was
+ *  compared, the scorer's own reason, and every response by outcome. */
+export function ComparisonNumbers({ d, runId, against }: { d: Delta; runId: string; against: string }) {
+  const { reqs, mainRun, prRead, mainRead } = useResponses(d, runId, against);
+  const review = deltaReviewCounts(d);
   return (
-    <section className="delta-panel">
-      <h2>PR impact · compared with baseline</h2>
-      {delta.isLoading && <p className="hint">comparing…</p>}
-      {delta.error && <p className="err">{String(delta.error)}</p>}
-      {unavailable &&
-        (unavailable.tapeMismatch ? (
-          <div className="delta-unavailable warn">
-            <b>Not comparable</b>: {unavailable.why}. The two runs scored different recordings, so neither can be read
-            against the other.
-          </div>
-        ) : (
-          <div className="delta-unavailable">
-            {unavailable.pending
-              ? stillPolling
-                ? "Delta pending"
-                : "Delta still pending after ten minutes; reload to check again"
-              : "No delta"}
-            : {unavailable.why}
-          </div>
-        ))}
-      {d && (
+    <>
+      <Facts d={d} mainRun={mainRun} />
+      <p className="hint">Scorer's reason: {d.verdict.reason}</p>
+      <p className="hint">
+        {review.blocking} blocking and {review.informational} informational points on {review.affectedRequests} requests; {review.shared} points are the same on main. A point is one call, one response status or one response field.
+      </p>
+      <Coverage d={d} />
+      {(prRead.state === "pending" || mainRead.state === "pending") && <LoadingLine>Reading the responses</LoadingLine>}
+      {prRead.state === "failed" && <p className="err">This PR's responses could not be read: {prRead.reason}</p>}
+      {mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its columns are unknown (—): {mainRead.reason}</p>}
+      <Matrix d={d} mainKnown={mainRead.state === "ok"} />
+      {reqs.length > 0 && (
         <>
-          <Facts d={d} mainRun={mainRun.data} />
-          {prRead.state === "failed" ? (
-            <p className="err">
-              This PR's response diffs could not be read, so the panel cannot say which requests differ: {prRead.reason}
-            </p>
-          ) : prRead.state === "pending" ? (
-            <p className="hint">loading the responses…</p>
-          ) : (
-            <Headline d={d}><AcknowledgeLine runId={runId} d={d} /></Headline>
-          )}
-          {prRead.state !== "ok" && <AcknowledgeLine runId={runId} d={d} />}
-          {mainRead.state === "failed" && (
-            <p className="err">
-              Main's response diffs could not be read, so its field and status columns are unknown (—): {mainRead.reason}
-            </p>
-          )}
-          {mainRead.state === "pending" && prRead.state === "ok" && <p className="hint">loading main's responses…</p>}
-          {calls.error && <p className="err">Boundary evidence could not be read: {String(calls.error)}. The published delta remains visible; exact event links are unavailable.</p>}
-          <BoundaryObservations d={d} calls={calls.data ?? []} runId={runId} callsLoading={calls.isLoading} />
-          {prRead.state === "ok" && reqs.length > 0 && (() => {
-            const prSpecific = reqs.filter((r) => r.outcome !== "same" && r.outcome !== "clean").length;
-            return (
-            <Fold
-              title="Responses"
-              count={prSpecific ? `${prSpecific} of ${reqs.length} with a PR-specific status or body change` : `no PR-specific status or body change in ${reqs.length}`}
-              open={prSpecific > 0}
-            >
-              <p className="hint">{reqs.length - prSpecific} of {reqs.length} published responses have no PR-specific status or body delta. Boundary observations are counted separately above.</p>
-              <Fold title="The three comparisons, in numbers" count="requests, then what differed inside them">
-                <Matrix d={d} mainKnown={mainRead.state === "ok"} />
-              </Fold>
-              <Fold title="Response overview" count="published outcome groups and lane hints">
-              <Tiles d={d} />
-              <p className="hint">Lanes are inferred hints, not proof of the connector or feature exercised. Use the exact request and coverage evidence to verify behavior.</p>
-              <Fold title="Responses by lane hint" count="responses per outcome; judged differences in parentheses">
-                <ByLane reqs={reqs} />
-              </Fold>
-              <Fold title="Every response" count="one square per response, in recording order; hover for the response, click to open its case">
-                <RequestMap reqs={reqs} runId={runId} />
-              </Fold>
-              </Fold>
-              {OUTCOME_ORDER.filter((o) => o !== "clean").map((o) => (
-                <OutcomeGroup key={o} outcome={o} reqs={reqs.filter((r) => r.outcome === o)} runId={runId} mainSha={mainSha} open={o !== "same"} />
-              ))}
-              <CleanList reqs={reqs.filter((r) => r.outcome === "clean")} />
-            </Fold>
-            );
-          })()}
-          <Coverage d={d} />
+          <Tiles d={d} />
+          <Fold title="Responses by connector and flow" count="inferred from the calls made, not proof of what was exercised">
+            <ByLane reqs={reqs} />
+          </Fold>
+          <Fold title="Every response" count="one square per response, in recording order">
+            <RequestMap reqs={reqs} runId={runId} />
+          </Fold>
+          <CleanList reqs={reqs.filter((r) => r.outcome === "clean")} />
         </>
       )}
-    </section>
+    </>
   );
 }

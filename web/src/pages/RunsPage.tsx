@@ -1,3 +1,4 @@
+import { Bar } from "../components/Skeleton";
 import { useEffect, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
@@ -134,7 +135,7 @@ export default function RunsPage() {
             </option>
           ))}
         </select>
-        <span className="hint">
+        <span className="hint" role="status">
           {loading ? "loading matching history…" : <>
             {filter ? `${rows.length} of ${page.length}` : page.length} runs on this page
             {runs.data?.next_cursor ? " · older runs available" : " · end of matching history"}
@@ -222,7 +223,12 @@ export default function RunsPage() {
         {/* Rows from the previous scope stay hidden while the next one loads —
             they would read as matches of the new search. Say so in the table
             itself, where the rows will appear, rather than leave it blank. */}
-        {loading && <p className="hint runempty" role="status">loading matching history…</p>}
+        {loading && Array.from({ length: 10 }, (_, i) => (
+          <div className="runrow skel-run" key={i} aria-hidden="true">
+            <span><Bar w={56} /></span><span><Bar w={128} h={18} /></span><span><Bar w={i % 2 ? "82%" : "64%"} /></span>
+            <span><Bar w="70%" /></span><span><Bar w="76%" /></span><span><Bar w={i % 3 ? "58%" : "78%"} /></span><span><Bar w={54} /></span><span />
+          </div>
+        ))}
 
         {!loading && !runs.error && rows.length === 0 && (
           <p className="hint runempty">

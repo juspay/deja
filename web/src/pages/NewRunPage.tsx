@@ -1,3 +1,4 @@
+import { LoadingLine } from "../components/Skeleton";
 import React from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
@@ -358,7 +359,7 @@ export default function NewRunPage() {
           </span>
 
           {available.isLoading && (
-            <p className="hint">listing the bucket… (this reads S3 and takes a moment)</p>
+            <LoadingLine>Listing the recordings in the bucket</LoadingLine>
           )}
 
           {/* A FAILURE TO LOOK IS NOT AN ABSENCE. This endpoint lists S3 and

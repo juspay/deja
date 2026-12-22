@@ -1,3 +1,4 @@
+import { LoadingLine, RowsSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -232,7 +233,8 @@ export default function RecordingsPage() {
     return (
       <>
         <h1>Recordings</h1>
-        <p className="hint">listing the bucket… (this reads S3 and takes a moment)</p>
+        <LoadingLine>Listing the recordings in the bucket</LoadingLine>
+        <RowsSkeleton rows={8} label="Loading recordings" />
       </>
     );
   }
