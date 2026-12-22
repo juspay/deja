@@ -1,3 +1,4 @@
+import { Bar, LoadingLine, ReportSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
@@ -447,7 +448,7 @@ const REACH_LABEL: Record<ChangeReach, string> = {
  */
 function ChangeReachPanel({ run }: { run: RunRow }) {
   const q = useChangeCoverage(run.run_id);
-  if (q.isLoading) return <p className="hint">assessing what this candidate changed…</p>;
+  if (q.isLoading) return <LoadingLine>Checking which of the changed code ran</LoadingLine>;
   if (q.error) return <p className="err">Changed-code coverage could not be read: {String(q.error)}. Its execution is unproven.</p>;
   const d = q.data;
   if (!d) return <p className="hint">Changed-code coverage is not available; its execution is unproven.</p>;
@@ -827,7 +828,13 @@ export default function ReportPage() {
     [setParams],
   );
 
-  if (run.isLoading) return <p className="hint">loading…</p>;
+  const crumb = (
+    <div className="crumb">
+      <Link to={withDebug(returnTo, debug)}>Runs</Link> <span>/</span>{" "}
+      <span className="hint">report</span>
+    </div>
+  );
+  if (run.isLoading) return <div className="report skel-report">{crumb}<ReportSkeleton /></div>;
   if (run.error || !run.data || !result) return <p className="err">{String(run.error)}</p>;
   const r = run.data;
   const driven = r.scorecard?.summary.total_correlations;
@@ -838,11 +845,7 @@ export default function ReportPage() {
 
   return (
     <div className="report">
-      <div className="crumb">
-        <Link to={withDebug(returnTo, debug)}>Runs</Link> <span>/</span>{" "}
-        <span className="hint">report</span>
-      </div>
-
+      {crumb}
       <RunHeader run={r} />
       {runParams(r)?.purpose === "baseline" && <BaselineNote run={r.run_id} label={runParams(r)?.label} />}
       {against && scored && isReplay ? (
@@ -884,7 +887,7 @@ export default function ReportPage() {
             </div>
           </details>
           {prDelta && <AlreadyOnMain d={prDelta} runId={r.run_id} against={against} />}
-          <Fold id="checked" title="How this was checked" note={checkedNote} open={!against}>
+          <Fold id="checked" title="How this was checked" note={against && coverage.isLoading ? <Bar w={180} /> : checkedNote} open={!against}>
             <h3>This run</h3>
             <RunFacts run={r} />
             <h3>Did the changed code run?</h3>

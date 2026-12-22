@@ -53,8 +53,9 @@ describe("run history navigation", () => {
     const html = render();
     expect(html).toContain('aria-label="search run history"');
     expect(html).toContain("loading matching history");
-    // The table itself says it is loading, not just the hint beside the search box.
-    expect(html).toMatch(/<p class="hint runempty" role="status">loading matching history/);
+    // The table itself shows it is loading, not just the hint beside the filters.
+    expect(html).toMatch(/<div class="runlist" aria-busy="true">.*skel-run/s);
+    expect(html).toMatch(/role="status">loading matching history/);
     expect(html).not.toContain("older-candidate");
     expect(html).not.toContain("end of matching history");
     expect(html).toContain('disabled=""');

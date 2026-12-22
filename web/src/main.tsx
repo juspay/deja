@@ -19,6 +19,7 @@ import "./styles.css";
 import { SIGN_IN_EVENT, actor, api, setActor } from "./lib/api";
 import { loginUrl, useMe } from "./lib/me";
 import { useSystems } from "./lib/systems";
+import { LoadingBar } from "./components/Skeleton";
 import RecordingsPage from "./pages/RecordingsPage";
 import NewRunPage from "./pages/NewRunPage";
 import RunsPage from "./pages/RunsPage";
@@ -160,6 +161,7 @@ function Shell() {
           {tab("/audit", "Audit")}
         </nav>
         <Identity />
+        <LoadingBar />
       </header>
       <main>
         <Outlet />

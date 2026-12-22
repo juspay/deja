@@ -507,7 +507,7 @@ describe("review evidence hierarchy", () => {
     const address = { kind: "call" as const, correlation: "request-a", boundary: "km", operation: "call_encryption_service", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 };
     const [g] = callGroups([{ ...deltaRow("unused"), address }]);
     const show = (loading: boolean, mainError?: string) => renderToStaticMarkup(<MemoryRouter><ChangedCall g={g} prCalls={indexCalls([])} mainCalls={undefined} runId="candidate" loading={loading} mainError={mainError} mixed={false} /></MemoryRouter>);
-    expect(show(true)).toContain("reading what differs");
+    expect(show(true)).toContain("Reading what differs");
     expect(show(true)).not.toContain("field by field");
     expect(show(false)).toContain("be shown field by field");
     expect(show(false, "404")).toContain("calls could not be read");

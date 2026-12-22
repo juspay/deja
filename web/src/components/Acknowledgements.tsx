@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Delta, RunRow, api, runParams } from "../lib/api";
 import { useActor } from "../lib/me";
 import { useDebug, withDebug } from "../lib/debug";
+import { Bar } from "./Skeleton";
 import { badgeOf, effectiveOf, groupCharged, useAcknowledgements } from "../lib/acknowledge";
 
 /**
@@ -83,9 +84,9 @@ export function AcknowledgeLine({ runId, d, calls }: { runId: string; d: Delta; 
       </div>
     );
   }
-  if (!acks.data) return null;
   const groups = groupCharged(d);
   if (groups.length === 0) return null;
+  if (!acks.data) return <p className="ack-line"><Bar w="46%" /></p>;
   const gh = acks.data.github;
   const effective = effectiveOf(d);
   const count = (state: string) => groups.filter((g) => g.ack?.state === state).length;

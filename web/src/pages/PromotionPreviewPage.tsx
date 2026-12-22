@@ -11,6 +11,7 @@
 // Everything here is read from one endpoint, `/cd/versions/{v}/promotion-preview`,
 // except the checks and the request, which are the calls the card made.
 
+import { PageSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -287,7 +288,7 @@ function Preview({ cfg, system, version }: { cfg: Extract<CdConfig, { enabled: t
     mutationFn: () => cdApi.promote(system, target, version, note.trim()),
     onSuccess: (r) => navigate(href(`/deployments/promotions/${r.id}`, system, cfg)),
   });
-  if (q.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading) return <PageSkeleton />;
   if (q.error) return (q.error as ApiError).status === 404 ? <div className="empty"><div className="et">No such version</div></div> : <p className="err">{String(q.error)}</p>;
   if (!q.data) return null;
   const p = q.data;
@@ -592,7 +593,7 @@ function Diff({ cfg, system, version }: { cfg: Extract<CdConfig, { enabled: true
   const source = sourceOf(cfg, target);
   const q = usePreview(system, version, target);
   const [show, setShow] = React.useState<Show>("changed");
-  if (q.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading) return <PageSkeleton />;
   if (q.error) return <p className="err">{String(q.error)}</p>;
   if (!q.data) return null;
   const p = q.data;

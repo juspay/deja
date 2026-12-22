@@ -1,3 +1,4 @@
+import { LoadingLine } from "./Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -569,6 +570,7 @@ export function ComparisonNumbers({ d, runId, against }: { d: Delta; runId: stri
         {review.blocking} blocking and {review.informational} informational points on {review.affectedRequests} requests; {review.shared} points are the same on main. A point is one call, one response status or one response field.
       </p>
       <Coverage d={d} />
+      {prRead.state === "pending" && <LoadingLine>Reading the responses</LoadingLine>}
       {prRead.state === "failed" && <p className="err">This PR's responses could not be read: {prRead.reason}</p>}
       {mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its columns are unknown (—): {mainRead.reason}</p>}
       <Matrix d={d} mainKnown={mainRead.state === "ok"} />

@@ -20,6 +20,7 @@
 //   /deployments/versions/:version/diff            the promotion delta, by merge
 //   /deployments/pull-requests/:owner/:repo/:n     where a pull request is
 
+import { PageSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
@@ -234,7 +235,7 @@ export function Frame({ title, crumb, children }: { title: React.ReactNode; crum
       </Link>
     );
   };
-  if (cfg.isLoading) return <p className="hint">loading…</p>;
+  if (cfg.isLoading) return <PageSkeleton />;
   const status = (cfg.error as ApiError | null)?.status;
   if (cfg.error && (status === 401 || status === 403)) return <MaintainersOnly err={cfg.error as ApiError} />;
   if (cfg.error) return <Off why={String(cfg.error)} />;
@@ -427,7 +428,7 @@ function Pipeline({ cfg, system }: { cfg: Extract<CdConfig, { enabled: true }>; 
     queryFn: () => cdApi.versions(system),
     refetchInterval: 30_000,
   });
-  if (envs.isLoading || versions.isLoading) return <p className="hint">loading…</p>;
+  if (envs.isLoading || versions.isLoading) return <PageSkeleton />;
   if (envs.error || versions.error) return <p className="err">{String(envs.error ?? versions.error)}</p>;
   const rows = envs.data?.environments ?? [];
   const byName = new Map(rows.map((r) => [r.environment, r]));
@@ -850,7 +851,7 @@ function requestWord(p: CdPromotion): { word: string; tone: string } {
 
 function PromotionsList({ cfg, system }: { cfg: Extract<CdConfig, { enabled: true }>; system: string }) {
   const q = useQuery({ queryKey: ["cd", "promotions", system, "all"], queryFn: () => cdApi.promotionsAll(system, 100), refetchInterval: 10_000 });
-  if (q.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading) return <PageSkeleton />;
   if (q.error) return <p className="err">{String(q.error)}</p>;
   const rows = q.data ?? [];
   const running = rows.filter(inFlight);
@@ -966,7 +967,7 @@ function PromotionDetail({ cfg, system, id }: { cfg: Extract<CdConfig, { enabled
   };
   const cancel = useMutation({ mutationFn: () => cdApi.cancelPromotion(id), onSuccess: refresh });
   const fail = useMutation({ mutationFn: (reason: string) => cdApi.markPromotionFailed(id, reason), onSuccess: refresh });
-  if (q.isLoading || versions.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading || versions.isLoading) return <PageSkeleton />;
   if (q.error) return (q.error as ApiError).status === 404 ? <div className="empty"><div className="et">No such request</div></div> : <p className="err">{String(q.error)}</p>;
   if (versions.error) return <p className="err">{String(versions.error)}</p>;
   if (!q.data) return null;
@@ -1202,7 +1203,7 @@ function Versions({ cfg, system }: { cfg: Extract<CdConfig, { enabled: true }>; 
   const [kind, setKind] = React.useState<"" | "release" | "merge">("");
   const q = useQuery({ queryKey: ["cd", "versions", system], queryFn: () => cdApi.versions(system), refetchInterval: 30_000 });
   const envs = useQuery({ queryKey: ["cd", "environments", system], queryFn: () => cdApi.environments(system), refetchInterval: 15_000 });
-  if (q.isLoading || envs.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading || envs.isLoading) return <PageSkeleton />;
   if (q.error || envs.error) return <p className="err">{String(q.error ?? envs.error)}</p>;
   const observed = envs.data?.environments.map((e) => ({ environment: e.environment, version: e.live?.version ?? null })) ?? [];
   const rows = (q.data?.versions ?? []).filter((x) => !kind || x.version.kind === kind);
@@ -1311,7 +1312,7 @@ export function VersionPage() {
 function VersionDetail({ cfg, system, version }: { cfg: Extract<CdConfig, { enabled: true }>; system: string; version: string }) {
   const q = useQuery({ queryKey: ["cd", "version", system, version], queryFn: () => cdApi.version(system, version), refetchInterval: 15_000 });
   const envs = useQuery({ queryKey: ["cd", "environments", system], queryFn: () => cdApi.environments(system), refetchInterval: 15_000 });
-  if (q.isLoading || envs.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading || envs.isLoading) return <PageSkeleton />;
   if (q.error || envs.error) return <p className="err">{String(q.error ?? envs.error)}</p>;
   if (!q.data) return null;
   const v = q.data.version;
@@ -1575,7 +1576,7 @@ function EnvironmentHistory({ cfg, system, env }: { cfg: Extract<CdConfig, { ena
     queryFn: () => cdApi.environmentDeployments(system, env),
     refetchInterval: 15_000,
   });
-  if (q.isLoading) return <p className="hint">loading…</p>;
+  if (q.isLoading) return <PageSkeleton />;
   if (q.error) return <p className="err">{String(q.error)}</p>;
   const rows = q.data ?? [];
   const live = rows.find((r) => isRunning(r.state));
@@ -1696,7 +1697,7 @@ export function PullRequestPage() {
         <Link to="/runs">replays</Link>
       </p>
       {q.isLoading || cfg.isLoading || (!!q.data?.versions.length && observationsLoading) ? (
-        <p className="hint">loading…</p>
+        <PageSkeleton />
       ) : q.error ? (
         (q.error as { status?: number }).status === 404 ? (
           <Off />

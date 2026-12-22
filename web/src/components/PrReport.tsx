@@ -21,6 +21,7 @@ import {
 } from "../lib/prReport";
 import { AcknowledgeLine } from "./Acknowledgements";
 import { OUTCOME_ORDER, OutcomeGroup, sharedParent, useResponses } from "./DeltaSummary";
+import { Bar, FieldsSkeleton, LoadingLine, VerdictSkeleton } from "./Skeleton";
 import { revealExecution } from "./UnifiedView";
 
 /**
@@ -55,13 +56,14 @@ export function useChangeCoverage(runId: string, enabled = true) {
 
 /* --------------------------------------------------------------- verdict --- */
 
-export function VerdictCard({ d, reach, children }: { d: Delta; reach: ReachLine | null; children?: React.ReactNode }) {
+export function VerdictCard({ d, reach, reachPending, children }: { d: Delta; reach: ReachLine | null; reachPending?: boolean; children?: React.ReactNode }) {
   const v = verdictOf(d);
   return (
     <div className={`rp-verdict ${v.tone}`}>
       <strong>{v.title}</strong>
       {v.detail && <p>{v.detail}</p>}
       {children}
+      {reachPending && <p className="reach"><Bar w="52%" /></p>}
       {reach && (
         <p className={reach.warn ? "reach warn" : "reach"}>
           {reach.lead && <b>{reach.lead} </b>}
@@ -134,7 +136,7 @@ export function ChangedCall({ g, parent, prCalls, mainCalls, runId, loading, mai
       <div>
         <div className="mono name">{g.boundary} · {g.operation}{detail?.table && ` · ${detail.table}`}{mixed && !g.blocking && <span className="chip muted">doesn't block</span>}</div>
         <div className="where" title={g.where}>in {parent ?? g.where}</div>
-        {!detail && <div className="also">reading what differs…</div>}
+        {!detail && <FieldsSkeleton />}
         {detail && (
           <>
             {detail.added > 0 && <div className="field added mono">+ new call{on(detail.added)}</div>}
@@ -191,13 +193,18 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
   const responseRows = d.rows.some((r) => r.address.kind !== "call" && !["inherited", "clean"].includes(deltaFamily(r.bucket)));
   if (groups.length === 0 && restored.length === 0 && !responseRows) return null;
   const placeOf = (g: CallGroup) => groups.some((o) => o !== g && o.boundary === g.boundary && o.operation === g.operation) ? undefined : parent;
+  const reading = calls.isLoading || mainCalls.isLoading || (responseRows && prRead.state === "pending");
   const mixed = groups.some((g) => g.blocking) && groups.some((g) => !g.blocking);
   return (
     <section className="rp-changes">
-      {(groups.length > 0 || responseRows) && <h2>What changed</h2>}
+      {(groups.length > 0 || responseRows) && (
+        <div className="title">
+          <h2>What changed</h2>
+          {reading && <LoadingLine slow="Large runs can take up to 30 seconds.">Reading what differs.</LoadingLine>}
+        </div>
+      )}
       {responseRows && prRead.state === "failed" && <p className="err">This PR's responses could not be read, so the changed fields aren't listed: {prRead.reason}</p>}
       {responseRows && mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its values are missing below: {mainRead.reason}</p>}
-      {responseRows && prRead.state === "pending" && <p className="hint">reading the responses…</p>}
       {moved.map(([o, rs]) => <OutcomeGroup key={o} outcome={o} reqs={rs} runId={runId} mainSha={against.split("-")[2] ?? against} open />)}
       {calls.error && <p className="err">This run's calls could not be read, so what differs isn't listed: {String(calls.error)}</p>}
       {!calls.error && groups.map((g) => (
@@ -233,6 +240,7 @@ function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: s
   return (
     <>
       <p className="hint">Main and this PR differ from the recording in the same way here, so none of it is counted against the PR.</p>
+      {calls.isLoading && <LoadingLine>Reading the captured calls</LoadingLine>}
       {groups.map((g) => <SharedCall key={g.key} g={g} calls={index} runId={runId} />)}
       <OutcomeGroup outcome="same" reqs={reqs.filter((r) => r.outcome === "same")} runId={runId} mainSha={against.split("-")[2] ?? against} open={false} />
     </>
@@ -263,7 +271,7 @@ export function PrImpact({ run, against }: { run: RunRow; against: string }) {
   });
   const updates = useQueryClient().getQueryState(["delta", runId, against])?.dataUpdateCount ?? 0;
   const coverage = useChangeCoverage(runId);
-  if (delta.isLoading) return <div className="rp-verdict unknown"><strong>Comparing with main…</strong></div>;
+  if (delta.isLoading) return <VerdictSkeleton />;
   if (delta.error) return <div className="rp-verdict unknown"><strong>The comparison with main could not be read</strong><p>{String(delta.error)}</p></div>;
   const none = deltaUnavailable(delta.data);
   if (none) {
@@ -278,9 +286,10 @@ export function PrImpact({ run, against }: { run: RunRow; against: string }) {
   }
   const d = delta.data as Delta;
   const tone = verdictOf(d).tone;
+  const saysReach = tone === "same" || tone === "accepted";
   return (
     <>
-      <VerdictCard d={d} reach={tone === "same" || tone === "accepted" ? reachLine(coverage.data, coverage.error) : null}>
+      <VerdictCard d={d} reach={saysReach ? reachLine(coverage.data, coverage.error) : null} reachPending={saysReach && coverage.isLoading}>
         <AcknowledgeLine runId={runId} d={d} calls={callGroups(d.rows.filter((r) => isPrSpecific(r) && r.blocking)).length} />
       </VerdictCard>
       <WhatChanged d={d} runId={runId} against={against} />
