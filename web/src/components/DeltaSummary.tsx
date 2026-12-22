@@ -93,7 +93,7 @@ export function SideCell({ v, sameAsMain = false }: { v: FieldSide; sameAsMain?:
   );
 }
 
-function short(id: string) {
+export function short(id: string) {
   return id.length > 14 ? `…${id.slice(-12)}` : id;
 }
 
@@ -160,7 +160,7 @@ function Matrix({ d, mainKnown }: { d: Delta; mainKnown: boolean }) {
   // null: main's response diffs are not known, so a count would be a guess
   const cell = (x: number | null, hot: boolean) =>
     x === null ? (
-      <td className="num" title="main's response diffs could not be read">—</td>
+      <td className="num" title="main's responses have not been read">—</td>
     ) : (
       <td className={`num ${x ? (hot ? "hot" : "") : "zero"}`}>{x}</td>
     );
@@ -552,6 +552,8 @@ export function useResponses(d: Delta | null, runId: string, against: string) {
   return {
     reqs,
     mainRun: mainRun.data,
+    /** Main's commit as its run id carries it, else the id itself. */
+    mainSha: /^[0-9a-f]{7,40}$/.exec(against.split("-")[2] ?? "")?.[0] ?? against,
     prRead: readState({ data: prDiffs.data, error: prDiffs.error }),
     mainRead: readState({ data: mainDiffs.data, error: mainDiffs.error }),
   };
@@ -570,7 +572,7 @@ export function ComparisonNumbers({ d, runId, against }: { d: Delta; runId: stri
         {review.blocking} blocking and {review.informational} informational points on {review.affectedRequests} requests; {review.shared} points are the same on main. A point is one call, one response status or one response field.
       </p>
       <Coverage d={d} />
-      {prRead.state === "pending" && <LoadingLine>Reading the responses</LoadingLine>}
+      {(prRead.state === "pending" || mainRead.state === "pending") && <LoadingLine>Reading the responses</LoadingLine>}
       {prRead.state === "failed" && <p className="err">This PR's responses could not be read: {prRead.reason}</p>}
       {mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its columns are unknown (—): {mainRead.reason}</p>}
       <Matrix d={d} mainKnown={mainRead.state === "ok"} />

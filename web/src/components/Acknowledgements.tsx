@@ -86,7 +86,9 @@ export function AcknowledgeLine({ runId, d, calls }: { runId: string; d: Delta; 
   }
   const groups = groupCharged(d);
   if (groups.length === 0) return null;
-  if (!acks.data) return <p className="ack-line"><Bar w="46%" /></p>;
+  if (acks.data === undefined) return <p className="ack-line"><Bar w="46%" /></p>;
+  // Null: the run names no pull request, so there is nothing to acknowledge.
+  if (!acks.data) return null;
   const gh = acks.data.github;
   const effective = effectiveOf(d);
   const count = (state: string) => groups.filter((g) => g.ack?.state === state).length;

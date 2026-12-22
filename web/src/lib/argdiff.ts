@@ -64,9 +64,10 @@ function isPairList(v: unknown): v is [string, unknown][] {
 /* A header list keyed by lower-cased name. A name that repeats (set-cookie)
    keeps every value, in arrival order, so multiplicity still compares. */
 function pairsByName(pairs: [string, unknown][]): Record<string, unknown> {
-  const out: Record<string, unknown[]> = {};
+  // No prototype: a header may be named `constructor` or `__proto__`.
+  const out: Record<string, unknown[]> = Object.create(null);
   for (const [name, value] of pairs) (out[name.toLowerCase()] ??= []).push(value);
-  const flat: Record<string, unknown> = {};
+  const flat: Record<string, unknown> = Object.create(null);
   for (const [k, vs] of Object.entries(out)) flat[k] = vs.length === 1 ? vs[0] : vs;
   return flat;
 }
@@ -110,8 +111,16 @@ function isReorder(a: unknown[], b: unknown[]): boolean {
   return ka.every((k, i) => k === kb[i]);
 }
 
-function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
+/** Each level compares everything below it, so an absurdly deep document would
+ *  hang the page. Past this depth the rest is one leaf. */
+const MAX_DEPTH = 100;
+
+function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[], depth = 0) {
   if (JSON.stringify(rec) === JSON.stringify(cand)) return;
+  if (depth === MAX_DEPTH) {
+    out.push({ path, recorded: rec, candidate: cand });
+    return;
+  }
   if (isObj(rec) && isObj(cand)) {
     // A body captured both parsed and as bytes: the parsed form says what
     // changed; the bytes would repeat it as thousands of one-byte leaves.
@@ -119,7 +128,7 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
     const parsedOnBoth = rec.json != null && cand.json != null;
     for (const k of new Set([...Object.keys(rec), ...Object.keys(cand)])) {
       if (parsedOnBoth && k === "raw_bytes") continue;
-      walk(rec[k], cand[k], path ? `${path}.${k}` : k, out);
+      walk(rec[k], cand[k], path ? `${path}.${k}` : k, out, depth + 1);
     }
     return;
   }
@@ -131,7 +140,7 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
   const pairish = (v: unknown, other: unknown): v is [string, unknown][] =>
     isPairList(v) || (Array.isArray(v) && v.length === 0 && isPairList(other));
   if (pairish(rec, cand) && pairish(cand, rec)) {
-    walk(pairsByName(rec), pairsByName(cand), path, out);
+    walk(pairsByName(rec), pairsByName(cand), path, out, depth + 1);
     return;
   }
   if (Array.isArray(rec) && Array.isArray(cand) && rec.length === cand.length) {
@@ -143,19 +152,19 @@ function walk(rec: unknown, cand: unknown, path: string, out: LeafDiff[]) {
     // `payment_methods_enabled` read as "the candidate sent a different payment
     // method at position 0", which is worse than saying nothing.
     if (isReorder(rec, cand)) return;
-    for (let i = 0; i < rec.length; i++) walk(rec[i], cand[i], `${path}[${i}]`, out);
+    for (let i = 0; i < rec.length; i++) walk(rec[i], cand[i], `${path}[${i}]`, out, depth + 1);
     return;
   }
   const recDoc = parsedDocument(rec);
   const candDoc = parsedDocument(cand);
   if (recDoc !== undefined && candDoc !== undefined) {
-    walk(recDoc, candDoc, path ? `${path}(json)` : "(json)", out);
+    walk(recDoc, candDoc, path ? `${path}(json)` : "(json)", out, depth + 1);
     return;
   }
   const recB64 = base64Document(rec);
   const candB64 = base64Document(cand);
   if (recB64 !== undefined && candB64 !== undefined) {
-    walk(recB64, candB64, path ? `${path}(base64 json)` : "(base64 json)", out);
+    walk(recB64, candB64, path ? `${path}(base64 json)` : "(base64 json)", out, depth + 1);
     return;
   }
   // a changed leaf (or array, or shape change)

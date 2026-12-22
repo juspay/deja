@@ -14,7 +14,6 @@ import {
 } from "./api";
 import { callAtAddress, effectiveOf } from "./acknowledge";
 import { diffArgs } from "./argdiff";
-import { deltaRequestCounts } from "./comparison";
 import { changeLabel } from "./prOverlay";
 import { namedBinds } from "./sqlbinds";
 
@@ -41,7 +40,8 @@ export type FieldChange = {
   label: string;
   /** Every full path this label stands for. */
   paths: string[];
-  /** Shown only for a bare null, boolean or number that is the same everywhere. */
+  /** Shown only for a null or a boolean that is the same everywhere: a string
+   *  or a number may be a secret. */
   value?: string;
   requests: number;
 };
@@ -92,7 +92,9 @@ export function indexCalls(calls: CallRecord[]): CallIndex {
 const callOf = (r: DeltaRow, calls: CallIndex) => callAtAddress(r.address, calls.get(r.address.correlation) ?? []);
 
 /** Main matched the recording on an introduced row, so the recording stands in
- *  for main there. Only a row main also moved needs main's own calls. */
+ *  for main there. Only a row main also moved needs main's own calls. "Matched"
+ *  includes differences an approved noise rule excuses; the ledger doesn't say
+ *  which fields those are, so one could be listed here as the PR's. */
 export const needsMainCalls = (rows: DeltaRow[]) =>
   rows.some((r) => r.address.kind === "call" && isPrSpecific(r) && typeof r.m === "object");
 
@@ -102,6 +104,11 @@ function at(value: unknown, path: string): unknown {
   return cur;
 }
 
+/** Field names are captured too, and a map may be keyed by an email, a card
+ *  number or a token. Such a step is hidden wherever a path is shown. */
+const maskKeys = (path: string) =>
+  path.replace(/[^\s[\]]*@[^\s[\]]*|[^.[\]\s]*\d{6,}[^.[\]\s]*|[^.[\]\s]{65,}/g, "…");
+
 /** The field as a reader names it: a header by its name, anything else by the
  *  last two steps of its path. The same body captured as text and as JSON
  *  gives the same label, so it is listed once. */
@@ -110,15 +117,28 @@ function labelOf(path: string, args: unknown): string {
   if (listed) {
     const entry = at(args, listed[1]) as { key?: unknown; name?: unknown } | undefined;
     const name = entry?.key ?? entry?.name;
-    return typeof name === "string" ? `header ${name}` : "a header";
+    return typeof name === "string" ? `header ${maskKeys(name)}` : "a header";
   }
-  const header = /(?:^|\.)headers\.([^.]+)$/i.exec(path);
+  const shown = maskKeys(path);
+  const header = /(?:^|\.)headers\.([^.]+)$/i.exec(shown);
   if (header) return `header ${header[1]}`;
-  const steps = path.split(".").map((x) => x.replace(/\((?:base64 )?json\)/g, ""));
+  const steps = shown.split(".").map((x) => x.replace(/\((?:base64 )?json\)/g, ""));
   return steps.filter(Boolean).slice(-2).join(".") || "the whole value";
 }
 
-const bare = (v: unknown) => (v === null || typeof v === "boolean" || typeof v === "number" ? String(v) : undefined);
+const bare = (v: unknown) => (v === null || typeof v === "boolean" ? String(v) : undefined);
+
+/** The leaves that differ, by column when the columns differ. Captured data can
+ *  be nested too deeply to walk: that call can't be shown, the rest still can. */
+function leavesOf(before: unknown, after: unknown) {
+  try {
+    const [b, a] = [namedBinds(before), namedBinds(after)];
+    const byColumn = b && a ? diffArgs(b, a) : [];
+    return byColumn.length > 0 ? byColumn : diffArgs(before, after);
+  } catch {
+    return [];
+  }
+}
 
 export type GroupDetail = {
   fields: FieldChange[];
@@ -141,10 +161,7 @@ export function groupDetail(g: CallGroup, prCalls: CallIndex, mainCalls: CallInd
   const tables = new Set<string>();
   const mainSide = (row: DeltaRow) => (row.m === "tape" ? callOf(row, prCalls)?.recorded : mainCalls && callOf(row, mainCalls)?.observed);
   const note = (id: string, before: unknown, after: unknown): boolean => {
-    const [b, a] = [namedBinds(before), namedBinds(after)];
-    // When the columns agree, what differs is elsewhere in the call.
-    const byColumn = b && a ? diffArgs(b, a) : [];
-    const leaves = byColumn.length > 0 ? byColumn : diffArgs(before, after);
+    const leaves = leavesOf(before, after);
     const table = (after as { table?: unknown } | null | undefined)?.table;
     if (typeof table === "string") tables.add(table);
     for (const leaf of leaves) {
@@ -152,7 +169,8 @@ export function groupDetail(g: CallGroup, prCalls: CallIndex, mainCalls: CallInd
       const label = labelOf(leaf.path, after);
       const key = `${kind} ${label}`;
       const e = fields.get(key) ?? { change: { kind, label, paths: [], requests: 0 }, on: new Set<string>(), values: new Set<string | undefined>() };
-      if (!e.change.paths.includes(leaf.path)) e.change.paths.push(leaf.path);
+      const path = maskKeys(leaf.path);
+      if (!e.change.paths.includes(path)) e.change.paths.push(path);
       e.on.add(id);
       e.values.add(kind === "added" ? bare(leaf.candidate) : kind === "removed" ? bare(leaf.recorded) : undefined);
       fields.set(key, e);
@@ -206,6 +224,10 @@ function changePhrase(rows: DeltaRow[]): string {
 }
 const requestsIn = (rows: DeltaRow[]) => new Set(rows.map((r) => r.address.correlation)).size;
 
+/** Main differs from the recording here and this PR doesn't. A call main left
+ *  out can come back changed: it is resolved, but it does not match. */
+export const backOnRecording = (r: DeltaRow) => deltaFamily(r.bucket) === "resolved" && typeof r.y !== "object";
+
 /** The one sentence at the top. "Same as main" is said only when no published
  *  row separates the two runs. */
 export function verdictOf(d: Delta): PrVerdict {
@@ -224,7 +246,8 @@ export function verdictOf(d: Delta): PrVerdict {
   const blocking = specific.filter((r) => r.blocking);
   const resolved = d.rows.filter((r) => deltaFamily(r.bucket) === "resolved");
   const missed = d.uncovered.m_only.length + d.uncovered.y_only.length;
-  const notes = missed ? [`${missed} request${s(missed)} ran on only one side and ${missed === 1 ? "was" : "were"} not compared.`] : [];
+  const unjudged = doubtful.filter(([, v]) => !v).map(([who]) => `The scorer's verdict on ${who} is missing, so it may have been inconclusive.`);
+  const notes = missed ? [`${missed} request${s(missed)} ran on only one side and ${missed === 1 ? "was" : "were"} not compared.`, ...unjudged] : unjudged;
   const responsesMoved = [...specific, ...resolved].some((r) => r.address.kind !== "call");
   if (!responsesMoved && specific.length > 0) notes.unshift("Responses to callers are the same as on main.");
   const say = (extra: (string | false)[] = []) => [...extra.filter(Boolean), ...notes].join(" ") || null;
@@ -240,14 +263,23 @@ export function verdictOf(d: Delta): PrVerdict {
     return { tone: "same", title: "Nothing here blocks this PR", detail: say([`It does differ from main in ${changePhrase(specific)}, on ${of(requestsIn(specific))}, in ways the scorer doesn't count.`]) };
   }
   if (resolved.length > 0) {
-    const n = requestsIn(resolved);
-    return { tone: "same", title: "This PR adds no new difference", detail: say([`On ${of(n)}, it matches the recording again where main doesn't.`]) };
+    const back = requestsIn(resolved.filter(backOnRecording));
+    const remade = requestsIn(resolved.filter((r) => !backOnRecording(r)));
+    return {
+      tone: "same",
+      title: "This PR adds no new difference",
+      detail: say([
+        back > 0 && `On ${of(back)}, it matches the recording again where main doesn't.`,
+        remade > 0 && `On ${of(remade)}, it makes a call main leaves out, but not as recorded.`,
+      ]),
+    };
   }
   return { tone: "same", title: `This PR behaves the same as main on ${total === 1 ? "the 1 request" : `all ${total} requests`}${missed ? " both ran" : ""}`, detail: say() };
 }
 
-/** Requests on which main itself differs from the recording. */
-export const alreadyOnMain = (d: Delta) => deltaRequestCounts(d).recVsMain;
+/** Requests with a difference from the recording that main has too, whatever
+ *  else this PR changes on them. */
+export const alreadyOnMain = (d: Delta) => requestsIn(d.rows.filter((r) => deltaFamily(r.bucket) === "inherited"));
 
 /* -------------------------------------------------------- changed code ran --- */
 

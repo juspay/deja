@@ -14,8 +14,9 @@ const delta = (rows: DeltaRow[], pass: boolean, over: Partial<Delta> = {}): Delt
   m_run: "main", y_run: "pr", canon_version: 1,
   verdict: { pass, introduced: 0, changed: 0, inherited: 0, resolved: 0, reason: "the scorer's reason" },
   buckets: {}, lanes: [], rows, clean: 0, covered_correlations: 100, uncovered: { m_only: [], y_only: [], addresses: 0 },
-  tape: "t", sides: { m: { run: "main", tape_verdict: null, candidate: null }, y: { run: "pr", tape_verdict: null, candidate: null } }, ...over,
+  tape: "t", sides: { m: { run: "main", tape_verdict: judged, candidate: null }, y: { run: "pr", tape_verdict: judged, candidate: null } }, ...over,
 });
+const judged = { pass: true, inconclusive: false, reason: "r" };
 const call = (correlation: string, recorded: unknown, observed: unknown): CallRecord => ({
   correlation_id: correlation, source_event_global_sequence: 1, boundary: "km", trait_name: "T", method_name: "encrypt", kind: "value_diverged", blocking: true,
   recorded: { args: recorded, span_path: "request>root>webhook>encrypt" }, observed: { args: observed, span_path: "request>root>webhook>encrypt" },
@@ -57,9 +58,13 @@ describe("the verdict sentence", () => {
     expect(verdictOf(d).title).toContain("changes 1 call");
   });
   it("claims nothing when a side could not be judged or nothing was compared", () => {
-    const d = delta([], true);
-    d.sides.m.tape_verdict = { pass: false, inconclusive: true, reason: "seed gap" };
-    expect(verdictOf(d)).toMatchObject({ tone: "unknown", detail: expect.stringContaining("seed gap") });
+    for (const side of ["m", "y"] as const) {
+      const d = delta([], true);
+      d.sides[side].tape_verdict = { pass: false, inconclusive: true, reason: "seed gap" };
+      expect(verdictOf(d)).toMatchObject({ tone: "unknown", detail: expect.stringContaining("seed gap") });
+      d.sides[side].tape_verdict = null;
+      expect(verdictOf(d).detail).toContain("is missing");
+    }
     expect(verdictOf(delta([], true, { covered_correlations: 0 })).tone).toBe("unknown");
   });
   it("names the requests only one run drove", () => {
@@ -69,6 +74,15 @@ describe("the verdict sentence", () => {
   });
   it("falls back to the scorer's reason when it fails a run with no blocking row", () => {
     expect(verdictOf(delta([], false))).toMatchObject({ tone: "review", detail: "the scorer's reason" });
+  });
+  it("counts only what blocks in the title, on the requests it blocks", () => {
+    const v = verdictOf(delta([callRow("a"), callRow("b", { blocking: false }, "send"), callRow("c", { bucket: "inherited", m: { hash: "x" }, y: { hash: "x" }, blocking: false }, "get")], false));
+    expect(v.title).toBe("This PR changes 1 call, on 1 of 100 requests");
+  });
+  it("says a call matches the recording again only when it does", () => {
+    const resolved = (over: Partial<DeltaRow>) => verdictOf(delta([callRow("a", { bucket: "resolved_omission", m: "absent", blocking: false, ...over })], true)).detail;
+    expect(resolved({ y: "tape" })).toBe("On 1 of 100 requests, it matches the recording again where main doesn't.");
+    expect(resolved({ y: { hash: "other" } })).toBe("On 1 of 100 requests, it makes a call main leaves out, but not as recorded.");
   });
   it("counts drift already on main in requests, not rows", () => {
     const inherited = { bucket: "inherited" as const, m: { hash: "x" }, y: { hash: "x" } };
@@ -89,8 +103,38 @@ describe("what a changed call says", () => {
     const headers = (v: string) => ({ headers: [{ key: "x-signature", value: v }] });
     expect(detail([callRow("a")], [call("a", headers("one"), headers("two"))]).fields).toEqual([{ kind: "changed", label: "header x-signature", paths: ["headers[0].value"], requests: 1, value: undefined }]);
   });
-  it("shows no value for an added string, which may be a secret", () => {
-    expect(detail([callRow("a")], [call("a", { k: 1 }, { k: 1, token: "s3cret" })]).fields[0]).toMatchObject({ label: "token", value: undefined });
+  it("shows no value for an added string or number, which may be a secret", () => {
+    for (const v of ["s3cret", 998877]) expect(detail([callRow("a")], [call("a", { k: 1 }, { k: 1, token: v })]).fields[0]).toMatchObject({ label: "token", value: undefined });
+  });
+  it("hides a map key that is itself data, in the label and in the full path", () => {
+    for (const key of ["jo.doe@example.com", "4111111111111111", "k".repeat(80)]) {
+      const [f] = detail([callRow("a")], [call("a", { by: {} }, { by: { [key]: true } })]).fields;
+      expect(JSON.stringify(f)).not.toContain(key);
+      expect(JSON.stringify(f)).not.toContain("doe");
+      expect(f.label).toContain("…");
+    }
+    expect(detail([callRow("a")], [call("a", {}, { meta: { skip_call_to_cau: null } })]).fields[0].label).toBe("meta");
+  });
+  it("names a removed field, and gives a value only when every request has the same one", () => {
+    expect(detail([callRow("a")], [call("a", { a: 1, b: null }, { a: 1 })]).fields).toMatchObject([{ kind: "removed", label: "b", value: "null" }]);
+    expect(detail([callRow("a"), callRow("b")], [call("a", {}, { x: true }), call("b", {}, { x: false })]).fields).toMatchObject([{ label: "x", requests: 2, value: undefined }]);
+  });
+  it("compares results when that is what the scorer compared", () => {
+    const c = call("a", { arg: 1 }, { arg: 2 });
+    c.comparison = { version: 1, subject: "result", verdict: { kind: "diverged" } };
+    c.recorded!.result = { status: 1 };
+    c.observed!.result = { status: 2 };
+    expect(detail([callRow("a")], [c]).fields.map((f) => f.label)).toEqual(["status"]);
+  });
+  it("survives captured data built to break it, and says which call it can't show", () => {
+    const headers = (v: string) => ({ headers: [["constructor", v], ["__proto__", v]] });
+    expect(detail([callRow("a")], [call("a", headers("1"), headers("2"))]).fields).toHaveLength(2);
+    // Deep enough to hang a walk that rereads the rest at every level.
+    const nested = (leaf: number, levels: number) => { let v: unknown = leaf; for (let i = 0; i < levels; i++) v = { v }; return v; };
+    expect(detail([callRow("a")], [call("a", nested(1, 2_000), nested(2, 2_000))]).fields).toHaveLength(1);
+    // A browser that cannot read it at all throws instead.
+    const unreadable = { toJSON() { throw new RangeError("Maximum call stack size exceeded"); } };
+    expect(detail([callRow("a")], [call("a", { v: 1 }, unreadable)])).toMatchObject({ fields: [], unread: 1 });
   });
   it("compares with main's own call where main also moved, not with the recording", () => {
     const row = callRow("a", { bucket: "changed", m: { hash: "main" } });
@@ -121,8 +165,16 @@ describe("a database call", () => {
   it("names binds by column, and leaves a bind it cannot name alone", () => {
     expect(namedBinds(db('INSERT INTO "t" ("id", "created", "status") VALUES ($1, DEFAULT, $2)', 7, "ok"))).toEqual({ id: 7, status: "ok" });
     expect(namedBinds(db('UPDATE "t" SET "status" = $1, "n" = $2 WHERE ("t"."status" = $3)', "ok", 1, "new"))).toEqual({ status: "ok", n: 1, "where status": "new" });
-    expect(namedBinds(db('SELECT 1 FROM "t" WHERE ("t"."a" = ANY($1))', 5))).toEqual({ $1: 5 });
+    expect(namedBinds(db('SELECT lower($1)', 5))).toEqual({ $1: 5 });
+    expect(namedBinds(db('INSERT INTO "t" ("id", "s") VALUES ($1, $2), ($3, DEFAULT)', 1, "x", 2))).toEqual({ id: 1, s: "x", "id (2)": 2 });
     expect(namedBinds({ key: "x" })).toBeNull();
+  });
+  it.each([
+    ['UPDATE "t" SET "s" = $1 WHERE ("t"."id" = ANY($2))', ["ok", [7]], 'UPDATE "t" SET "e" = $1, "s" = $2 WHERE ("t"."id" = ANY($3))', [null, "ok", [7]], "e"],
+    ['SELECT 1 FROM "t" WHERE (("t"."at" >= $1) AND ("t"."at" <= $2)) LIMIT $3', [1, 2, 50], 'SELECT 1 FROM "t" WHERE ((("t"."m" = $1) AND ("t"."at" >= $2)) AND ("t"."at" <= $3)) LIMIT $4', [null, 1, 2, 50], "where m"],
+  ])("shows one added name however the binds after it are used: %s", (was, wasBinds, now, nowBinds, added) => {
+    const d = groupDetail(callGroups([callRow("a")])[0], indexCalls([call("a", db(was as string, ...(wasBinds as unknown[])), db(now as string, ...(nowBinds as unknown[])))]), undefined);
+    expect(d.fields.map((f) => [f.kind, f.label])).toEqual([["added", added]]);
   });
   it("shows one added column, not every bind it renumbered", () => {
     const before = db('UPDATE "t" SET "status" = $1 WHERE ("t"."id" = $2)', "ok", 7);
@@ -140,6 +192,7 @@ describe("whether the changed code ran", () => {
     expect(reachLine(cov(["not_exercised", "unknown", "exercised"], 1, 1))).toMatchObject({ warn: true, text: "Of 3 changed items, 1 ran, 1 never ran and 1 can't be confirmed." });
     expect(reachLine(cov(["unknown"], 0, 1))).toMatchObject({ warn: false, text: "Whether the 1 changed item ran can't be confirmed." });
     expect(reachLine(cov(["not_exercised"], 1, 0))).toMatchObject({ warn: true, lead: "The 1 changed item never ran." });
+    expect(reachLine(cov(["unknown", "unknown", "exercised"], 0, 2))).toMatchObject({ warn: false, text: "Of 3 changed items, 1 ran and 2 can't be confirmed." });
     expect(reachLine(cov(["exercised", "exercised"], 0, 0))).toMatchObject({ warn: false, text: "All 2 changed items ran." });
   });
   it("says why when there is nothing to assess, or it could not be read", () => {

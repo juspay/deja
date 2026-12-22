@@ -3,11 +3,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, CallRecord, Delta, DeltaRow, RunRow, deltaFamily, deltaUnavailable } from "../lib/api";
 import { callAtAddress, callEvidenceHref } from "../lib/acknowledge";
-import { callComparisonText, deltaRequestCounts } from "../lib/comparison";
+import { callComparisonText } from "../lib/comparison";
 import { useDebug, withDebug } from "../lib/debug";
 import { pollPending } from "../lib/deltaPanel";
 import {
   alreadyOnMain,
+  backOnRecording,
   callGroups,
   CallGroup,
   CallIndex,
@@ -20,7 +21,7 @@ import {
   verdictOf,
 } from "../lib/prReport";
 import { AcknowledgeLine } from "./Acknowledgements";
-import { OUTCOME_ORDER, OutcomeGroup, sharedParent, useResponses } from "./DeltaSummary";
+import { OUTCOME_ORDER, OutcomeGroup, sharedParent, short, useResponses } from "./DeltaSummary";
 import { Bar, FieldsSkeleton, LoadingLine, VerdictSkeleton } from "./Skeleton";
 import { revealExecution } from "./UnifiedView";
 
@@ -56,15 +57,18 @@ export function useChangeCoverage(runId: string, enabled = true) {
 
 /* --------------------------------------------------------------- verdict --- */
 
+/** Whether the changed code ran is said where the verdict could be taken for
+ *  proof that it did no harm: when nothing is left to review. */
 export function VerdictCard({ d, reach, reachPending, children }: { d: Delta; reach: ReachLine | null; reachPending?: boolean; children?: React.ReactNode }) {
   const v = verdictOf(d);
+  const saysReach = v.tone === "same" || v.tone === "accepted";
   return (
     <div className={`rp-verdict ${v.tone}`}>
       <strong>{v.title}</strong>
       {v.detail && <p>{v.detail}</p>}
       {children}
-      {reachPending && <p className="reach"><Bar w="52%" /></p>}
-      {reach && (
+      {saysReach && reachPending && <p className="reach"><Bar w="52%" /></p>}
+      {saysReach && reach && (
         <p className={reach.warn ? "reach warn" : "reach"}>
           {reach.lead && <b>{reach.lead} </b>}
           {reach.text}
@@ -80,12 +84,9 @@ export function VerdictCard({ d, reach, reachPending, children }: { d: Delta; re
 const SHOWN_FIELDS = 5;
 const SIGN = { added: "+", removed: "−", changed: "~" } as const;
 
-function short(id: string) {
-  return id.length > 14 ? `…${id.slice(-12)}` : id;
-}
-
 /** Every request of a call group, with the way to its exact place in the
- *  call graph. */
+ *  call graph. `compared` also says how the scorer judged each call, or that
+ *  it can't be found, once the calls have been read. */
 function RequestLinks({ rows, calls, runId, compared }: { rows: DeltaRow[]; calls: CallIndex; runId: string; compared?: boolean }) {
   const debug = useDebug();
   const [shown, setShown] = React.useState(50);
@@ -100,7 +101,7 @@ function RequestLinks({ rows, calls, runId, compared }: { rows: DeltaRow[]; call
           return (
             <li key={i}>
               <Link className="mono" title={id} to={withDebug(href, debug)} onClick={() => revealExecution(true)}>{short(id)}</Link>
-              {call && <span className="hint">{callComparisonText(call)}</span>}
+              {compared && <span className="hint">{call ? callComparisonText(call) : "Comparison details not published at this exact address."}</span>}
             </li>
           );
         })}
@@ -183,17 +184,24 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
   const groups = React.useMemo(() => callGroups(specific), [specific]);
   const parent = React.useMemo(() => sharedParent(specific.filter((r) => r.address.kind === "call"))?.label, [specific]);
   const wantMain = React.useMemo(() => needsMainCalls(specific), [specific]);
-  const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: groups.length > 0 });
+  const restored = React.useMemo(() => callGroups(d.rows.filter(backOnRecording)), [d]);
+  const remade = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "resolved" && !backOnRecording(r))), [d]);
+  const wantCalls = groups.length + restored.length + remade.length > 0;
+  const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: wantCalls });
   const mainCalls = useQuery({ queryKey: ["calls", against], queryFn: () => api.calls(against), enabled: wantMain });
   const prIndex = React.useMemo(() => asIndex(calls.data), [calls.data]);
   const mainIndex = React.useMemo(() => (mainCalls.data ? asIndex(mainCalls.data) : undefined), [mainCalls.data]);
-  const { reqs, prRead, mainRead } = useResponses(d, runId, against);
+  const { reqs, prRead, mainRead, mainSha } = useResponses(d, runId, against);
   const moved = OUTCOME_ORDER.filter((o) => o !== "same" && o !== "clean").map((o) => [o, reqs.filter((r) => r.outcome === o)] as const).filter(([, rs]) => rs.length > 0);
-  const restored = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "resolved")), [d]);
   const responseRows = d.rows.some((r) => r.address.kind !== "call" && !["inherited", "clean"].includes(deltaFamily(r.bucket)));
-  if (groups.length === 0 && restored.length === 0 && !responseRows) return null;
+  if (!wantCalls && !responseRows) return null;
   const placeOf = (g: CallGroup) => groups.some((o) => o !== g && o.boundary === g.boundary && o.operation === g.operation) ? undefined : parent;
-  const reading = calls.isLoading || mainCalls.isLoading || (responseRows && prRead.state === "pending");
+  // Pending, not loading: a read paused offline has not answered either.
+  const readingCalls = wantCalls && calls.isPending;
+  const readingMain = wantMain && mainCalls.isPending;
+  // A table drawn before main's side is read would call its values unpublished.
+  const readingResponses = responseRows && prRead.state !== "failed" && (prRead.state === "pending" || mainRead.state === "pending");
+  const reading = readingCalls || readingMain || readingResponses;
   const mixed = groups.some((g) => g.blocking) && groups.some((g) => !g.blocking);
   return (
     <section className="rp-changes">
@@ -205,17 +213,24 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
       )}
       {responseRows && prRead.state === "failed" && <p className="err">This PR's responses could not be read, so the changed fields aren't listed: {prRead.reason}</p>}
       {responseRows && mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its values are missing below: {mainRead.reason}</p>}
-      {moved.map(([o, rs]) => <OutcomeGroup key={o} outcome={o} reqs={rs} runId={runId} mainSha={against.split("-")[2] ?? against} open />)}
+      {readingResponses ? <FieldsSkeleton /> : moved.map(([o, rs]) => <OutcomeGroup key={o} outcome={o} reqs={rs} runId={runId} mainSha={mainSha} open />)}
       {calls.error && <p className="err">This run's calls could not be read, so what differs isn't listed: {String(calls.error)}</p>}
       {!calls.error && groups.map((g) => (
         <ChangedCall key={g.key} g={g} parent={placeOf(g)} prCalls={prIndex} mainCalls={mainIndex} runId={runId} mixed={mixed}
-          loading={calls.isLoading || (mainCalls.isLoading && needsMainCalls(g.rows))}
+          loading={readingCalls || (readingMain && needsMainCalls(g.rows))}
           mainError={mainCalls.error ? String(mainCalls.error) : undefined} />
       ))}
       {calls.error && groups.map((g) => <div className="rp-call" key={g.key}><div><div className="mono name">{g.boundary} · {g.operation}</div><div className="where">{g.where}</div></div><div className="n">{g.requests.length} request{g.requests.length === 1 ? "" : "s"}</div></div>)}
       {restored.length > 0 && (
         <Fold title="Calls back on the recording" note={`${restored.length} call${restored.length === 1 ? "" : "s"} where main differs and this PR doesn't`}>
-          {restored.map((g) => <SharedCall key={g.key} g={g} calls={prIndex} runId={runId} />)}
+          {readingCalls && <LoadingLine>Reading the captured calls</LoadingLine>}
+          {restored.map((g) => <SharedCall key={g.key} g={g} calls={prIndex} runId={runId} read={!!calls.data} />)}
+        </Fold>
+      )}
+      {remade.length > 0 && (
+        <Fold title="Calls main leaves out, made differently here" note={`${remade.length} call${remade.length === 1 ? "" : "s"} this PR makes, but not as recorded`}>
+          {readingCalls && <LoadingLine>Reading the captured calls</LoadingLine>}
+          {remade.map((g) => <SharedCall key={g.key} g={g} calls={prIndex} runId={runId} read={!!calls.data} />)}
         </Fold>
       )}
     </section>
@@ -224,10 +239,10 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
 
 /* ------------------------------------------------- already different on main --- */
 
-function SharedCall({ g, calls, runId }: { g: CallGroup; calls: CallIndex; runId: string }) {
+function SharedCall({ g, calls, runId, read }: { g: CallGroup; calls: CallIndex; runId: string; read: boolean }) {
   return (
     <Fold title={`${g.boundary} · ${g.operation}`} note={`${g.requests.length} request${g.requests.length === 1 ? "" : "s"} · ${g.where}`}>
-      <RequestLinks rows={g.rows} calls={calls} runId={runId} compared />
+      <RequestLinks rows={g.rows} calls={calls} runId={runId} compared={read} />
     </Fold>
   );
 }
@@ -236,13 +251,21 @@ function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: s
   const groups = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "inherited")), [d]);
   const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: groups.length > 0 });
   const index = React.useMemo(() => asIndex(calls.data), [calls.data]);
-  const { reqs } = useResponses(d, runId, against);
+  const { reqs, prRead, mainRead, mainSha } = useResponses(d, runId, against);
+  const responses = new Set(d.rows.flatMap((r) => (r.address.kind !== "call" && deltaFamily(r.bucket) === "inherited" ? [`${r.address.correlation} ${r.address.request_sequence ?? 0}`] : []))).size;
+  const same = reqs.filter((r) => r.outcome === "same");
+  const reading = responses > 0 && prRead.state !== "failed" && (prRead.state === "pending" || mainRead.state === "pending");
+  const mixed = prRead.state === "ok" && !reading ? responses - same.length : 0;
   return (
     <>
       <p className="hint">Main and this PR differ from the recording in the same way here, so none of it is counted against the PR.</p>
-      {calls.isLoading && <LoadingLine>Reading the captured calls</LoadingLine>}
-      {groups.map((g) => <SharedCall key={g.key} g={g} calls={index} runId={runId} />)}
-      <OutcomeGroup outcome="same" reqs={reqs.filter((r) => r.outcome === "same")} runId={runId} mainSha={against.split("-")[2] ?? against} open={false} />
+      {calls.error && <p className="err">This run's calls could not be read, so how each was judged isn't shown: {String(calls.error)}</p>}
+      {responses > 0 && prRead.state === "failed" && <p className="err">This PR's responses could not be read, so {responses} response{responses === 1 ? "" : "s"} that differ{responses === 1 ? "s" : ""} the same way on main {responses === 1 ? "isn't" : "aren't"} listed: {prRead.reason}</p>}
+      {responses > 0 && mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its values are missing below: {mainRead.reason}</p>}
+      {((groups.length > 0 && calls.isPending) || reading) && <LoadingLine>Reading what differs</LoadingLine>}
+      {groups.map((g) => <SharedCall key={g.key} g={g} calls={index} runId={runId} read={!!calls.data} />)}
+      {!reading && <OutcomeGroup outcome="same" reqs={same} runId={runId} mainSha={mainSha} open={false} />}
+      {mixed > 0 && <p className="hint">{mixed} more response{mixed === 1 ? "" : "s"} also differ{mixed === 1 ? "s" : ""} from main, and {mixed === 1 ? "is" : "are"} listed under What changed.</p>}
     </>
   );
 }
@@ -250,9 +273,8 @@ function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: s
 export function AlreadyOnMain({ d, runId, against }: { d: Delta; runId: string; against: string }) {
   const n = alreadyOnMain(d);
   if (n === 0) return null;
-  const same = deltaRequestCounts(d).n("same");
   return (
-    <Fold title="Already different on main" note={`${n} of ${d.covered_correlations} requests${same === n ? ", not caused by this PR" : ""}`}>
+    <Fold title="Already different on main" note={`${n} of ${d.covered_correlations} requests, not caused by this PR`}>
       <SharedBody d={d} runId={runId} against={against} />
     </Fold>
   );
@@ -271,8 +293,9 @@ export function PrImpact({ run, against }: { run: RunRow; against: string }) {
   });
   const updates = useQueryClient().getQueryState(["delta", runId, against])?.dataUpdateCount ?? 0;
   const coverage = useChangeCoverage(runId);
-  if (delta.isLoading) return <VerdictSkeleton />;
   if (delta.error) return <div className="rp-verdict unknown"><strong>The comparison with main could not be read</strong><p>{String(delta.error)}</p></div>;
+  // Not `isLoading`: a read paused offline has neither answered nor failed.
+  if (!delta.data) return <VerdictSkeleton />;
   const none = deltaUnavailable(delta.data);
   if (none) {
     const title = none.tapeMismatch
@@ -285,11 +308,9 @@ export function PrImpact({ run, against }: { run: RunRow; against: string }) {
     return <div className={`rp-verdict ${none.tapeMismatch ? "review" : "unknown"}`}><strong>{title}</strong><p>{none.why}</p></div>;
   }
   const d = delta.data as Delta;
-  const tone = verdictOf(d).tone;
-  const saysReach = tone === "same" || tone === "accepted";
   return (
     <>
-      <VerdictCard d={d} reach={saysReach ? reachLine(coverage.data, coverage.error) : null} reachPending={saysReach && coverage.isLoading}>
+      <VerdictCard d={d} reach={reachLine(coverage.data, coverage.error)} reachPending={coverage.isPending}>
         <AcknowledgeLine runId={runId} d={d} calls={callGroups(d.rows.filter((r) => isPrSpecific(r) && r.blocking)).length} />
       </VerdictCard>
       <WhatChanged d={d} runId={runId} against={against} />

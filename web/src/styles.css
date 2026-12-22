@@ -910,8 +910,6 @@ main:has(.recintro) { max-width: 1440px; }
 .prstory .jpath, .prstory code { overflow-wrap: anywhere; word-break: break-word; }
 .prstory { min-width: 0; }
 .uvdsub { margin: 0 0 var(--s1); color: var(--text-faint); font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
-button.linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
-button.linkish:hover { text-decoration: underline; }
 
 /* Presence is per-side EVIDENCE, never a claim about whether a span ran. */
 .presdot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }

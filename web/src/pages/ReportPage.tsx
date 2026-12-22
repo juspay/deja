@@ -2,7 +2,7 @@ import { Bar, LoadingLine, ReportSkeleton } from "../components/Skeleton";
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, ChangeReach } from "../lib/api";
+import { api, ArtifactRow, CallRecord, HttpDiff, RunRow, Scorecard, StageRow, runParams, deltaUnavailable, ChangeReach } from "../lib/api";
 import { baselineContext, baselinePollMs, candidateRef, resultOf, RunResult } from "../lib/result";
 import { stageElapsedMs, useDebug, withDebug } from "../lib/debug";
 import { githubLinksOf } from "../lib/scope";
@@ -724,10 +724,9 @@ function BaselineContextLine({ run }: { run: RunRow }) {
 /**
  * THE REPORT. `/r/:runId` — the shareable link.
  *
- * It opens on a summary, not a tab bar: result, then what the result rests on,
- * then the ranked findings, then the evidence. Everything a reader needs to
- * decide whether to trust the verdict is above the first fold; nothing they need
- * is behind `?debug=1`, which only adds raw sources.
+ * A pull request's run opens on what it changed compared with main; any other
+ * run, and one that never finished, opens on its own result. The evidence and
+ * how it was checked follow in folds. `?debug=1` only adds raw sources.
  */
 export function RecordingFidelity({ run, result, paired }: { run: RunRow; result: RunResult; paired: boolean }) {
   const content = <><VerdictBanner result={result} /><Counters run={run} /></>;
@@ -736,7 +735,7 @@ export function RecordingFidelity({ run, result, paired }: { run: RunRow; result
   }
   const summary = run.scorecard?.summary;
   return (
-    <details className="rp-fold recording-fidelity">
+    <details className="rp-fold">
       <summary>
         This PR against the recording
         <span className="note">{summary?.matched_correlations} of {summary?.total_correlations} requests match it · main is not taken into account</span>
@@ -790,7 +789,7 @@ export default function ReportPage() {
     queryFn: () => api.delta(runId, against),
     enabled: !!against,
   });
-  const prDelta = delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
+  const prDelta = !delta.error && delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
 
   const coverage = useChangeCoverage(runId, isReplay && scored && !!against);
 
@@ -834,27 +833,33 @@ export default function ReportPage() {
       <span className="hint">report</span>
     </div>
   );
-  if (run.isLoading) return <div className="report skel-report">{crumb}<ReportSkeleton /></div>;
+  if (!run.data && !run.error) return <div className="report skel-report">{crumb}<ReportSkeleton /></div>;
   if (run.error || !run.data || !result) return <p className="err">{String(run.error)}</p>;
   const r = run.data;
   const driven = r.scorecard?.summary.total_correlations;
   const changedRequests = prDelta ? deltaReviewCounts(prDelta).affectedRequests : 0;
   const graphNote = `${changedRequests ? `${changedRequests} changed, ` : ""}${driven ?? "no"} in total`;
   const reach = against ? reachLine(coverage.data, coverage.error) : null;
-  const checkedNote = reach?.items ? (reach.text || reach.lead || "").replace(/\.$/, "").replace(/^[OAT]/, (c) => c.toLowerCase()) : "recording, matching, counts";
+  const checkedNote = reach?.items ? reach.text || reach.lead : "recording, matching, counts";
+  // A failed run produced no evidence, so neither a scorecard nor a delta it left behind may speak for it.
+  const comparing = !!against && scored && isReplay && result.state !== "NO_VERDICT";
+  // With no comparison to lead with, the run's own result is what there is to say. One still
+  // being prepared will replace it, unless the scorer could not judge the run at all.
+  const none = deltaUnavailable(delta.data);
+  const ownResult = !comparing || !!delta.error || (!!none && (!none.pending || result.state === "INCONCLUSIVE"));
+  const findingsNote = evidence.blocking
+    ? "could not be read"
+    : evidence.pending
+    ? "still reading"
+    : `${evidence.complete ? "" : "at least "}${findings.length} findings, before main is taken into account`;
 
   return (
     <div className="report">
       {crumb}
       <RunHeader run={r} />
       {runParams(r)?.purpose === "baseline" && <BaselineNote run={r.run_id} label={runParams(r)?.label} />}
-      {against && scored && isReplay ? (
-        <PrImpact run={r} against={against} />
-      ) : (
-        <RecordingFidelity run={r} result={result} paired={false} />
-      )}
-      {/* With no comparison to lead with, a run the scorer could not judge must still say so. */}
-      {against && scored && !prDelta && !delta.isLoading && result.state === "INCONCLUSIVE" && <VerdictBanner result={result} />}
+      {comparing && <PrImpact run={r} against={against} />}
+      {ownResult && <RecordingFidelity run={r} result={result} paired={false} />}
       <BaselineContextLine run={r} />
       {!(isReplay && scored) && <Fold title="Run details"><RunFacts run={r} /></Fold>}
       {isReplay && scored && !against && (
@@ -887,7 +892,7 @@ export default function ReportPage() {
             </div>
           </details>
           {prDelta && <AlreadyOnMain d={prDelta} runId={r.run_id} against={against} />}
-          <Fold id="checked" title="How this was checked" note={against && coverage.isLoading ? <Bar w={180} /> : checkedNote} open={!against}>
+          <Fold id="checked" title="How this was checked" note={against && coverage.isPending ? <Bar w={180} /> : checkedNote} open={!against}>
             <h3>This run</h3>
             <RunFacts run={r} />
             <h3>Did the changed code run?</h3>
@@ -899,8 +904,8 @@ export default function ReportPage() {
                 <ComparisonNumbers d={prDelta} runId={r.run_id} against={against} />
               </Fold>
             )}
-            {against && <RecordingFidelity run={r} result={result} paired />}
-            <Fold title="Every finding against the recording" note={`${findings.length} findings, before main is taken into account`}>
+            {!ownResult && <RecordingFidelity run={r} result={result} paired />}
+            <Fold title="Every finding against the recording" note={findingsNote}>
               {evidence.notes.map((note) => (
                 <p className="err" key={note}>
                   {note}

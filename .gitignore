@@ -42,4 +42,6 @@ demo/.env
 
 # Dashboard build inputs (dist is committed; node_modules is not)
 web/node_modules/
+# Local preview configs name internal hosts
+web/*.local.ts
 demo/.ucs-build/

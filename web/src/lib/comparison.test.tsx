@@ -513,6 +513,27 @@ describe("review evidence hierarchy", () => {
     expect(show(false, "404")).toContain("calls could not be read");
   });
 
+  it("says when a change is on only some requests, and which calls don't block", () => {
+    const at = (correlation: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: "encrypt", span_path: "request>encrypt", recorded_event: 12, occurrence: 0 });
+    const c = (id: string, over: object) => call({ correlation_id: id, boundary: "km", method_name: "encrypt", source_event_global_sequence: 12, recorded: { span_path: "request>encrypt", args: { k: 1 } }, observed: { span_path: "request>encrypt", args: { k: 2, ...over } } });
+    const show = (blocking: boolean) => {
+      const [g] = callGroups(["a", "b"].map((id) => ({ ...deltaRow("unused"), address: at(id), m: "tape" as const, blocking })));
+      return renderToStaticMarkup(<MemoryRouter><ChangedCall g={g} prCalls={indexCalls([c("a", { x: null }), c("b", {})])} mainCalls={undefined} runId="candidate" loading={false} mixed /></MemoryRouter>);
+    };
+    expect(show(true)).toContain('+ x: null<span class="on"> on 1 request</span>');
+    expect(show(true)).toMatch(/Differs: k<|differs: k</);
+    expect(show(true)).not.toContain("block</span>");
+    expect(show(false)).toContain("block</span>");
+  });
+
+  it("says whether the changed code ran only beside a verdict that leaves nothing to review", () => {
+    const reach = { warn: true, lead: "Some of the changed code never ran.", text: "", items: true };
+    const card = (d: Delta) => renderToStaticMarkup(<VerdictCard d={d} reach={reach} />);
+    const verdict = { ...delta([]).verdict, pass: true };
+    expect(card(delta([], { verdict }))).toContain("never ran");
+    expect(card(delta([deltaRow("$.a")]))).not.toContain("never ran");
+  });
+
   it("groups the PR's changed calls by call and place", () => {
     const at = (correlation: string, op: string, path: string) => ({ kind: "call" as const, correlation, boundary: "km", operation: op, span_path: path, recorded_event: 1, occurrence: 0 });
     const encrypt = "HTTP request>ROOT_SPAN>payments_confirm>create_event>crypto_operation>encrypt_via_api";
