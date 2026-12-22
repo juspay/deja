@@ -605,6 +605,10 @@ export const api = {
   // No consumer in this app today; kept as raw API surface.
   scorecard: (id: string) => request<Scorecard>(`/api/v1/runs/${id}/scorecard`),
   calls: (id: string) => request<CallRecord[]>(`/api/v1/runs/${id}/calls`),
+  /** The rows of `calls` at the addresses the delta charges to run `id`, from
+   *  that run's ledger (`y`) or main's (`m`). Never the whole ledger. */
+  chargedCalls: (id: string, against: string, side: "y" | "m") =>
+    request<CallRecord[]>(`/api/v1/runs/${id}/delta/calls?against=${encodeURIComponent(against)}&side=${side}`),
   httpDiffs: (id: string) => request<HttpDiff[]>(`/api/v1/runs/${id}/http-diffs`),
   graph: (id: string) => request<RunGraph>(`/api/v1/runs/${id}/graph`),
   changeCoverage: (id: string) =>

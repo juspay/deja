@@ -2,7 +2,7 @@ import React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, CallRecord, Delta, DeltaRow, RunRow, deltaFamily, deltaUnavailable } from "../lib/api";
-import { callAtAddress, callEvidenceHref } from "../lib/acknowledge";
+import { callAtAddress, callEvidenceHref, useChargedCalls } from "../lib/acknowledge";
 import { callComparisonText } from "../lib/comparison";
 import { useDebug, withDebug } from "../lib/debug";
 import { pollPending } from "../lib/deltaPanel";
@@ -33,10 +33,10 @@ import { revealExecution } from "./UnifiedView";
 
 /** A fold that builds its contents the first time it is opened: some hold
  *  thousands of rows nobody asked to see yet. */
-export function Fold({ id, title, note, open = false, children }: { id?: string; title: string; note?: React.ReactNode; open?: boolean; children: React.ReactNode }) {
+export function Fold({ id, title, note, open = false, onOpen, children }: { id?: string; title: string; note?: React.ReactNode; open?: boolean; onOpen?: () => void; children: React.ReactNode }) {
   const [opened, setOpened] = React.useState(open);
   return (
-    <details className="rp-fold" id={id} open={open} onToggle={(e) => { if (e.currentTarget.open) setOpened(true); }}>
+    <details className="rp-fold" id={id} open={open} onToggle={(e) => { if (e.currentTarget.open) { setOpened(true); onOpen?.(); } }}>
       <summary>{title}{note && <span className="note">{note}</span>}</summary>
       {opened && <div className="body">{children}</div>}
     </details>
@@ -186,15 +186,15 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
   const wantMain = React.useMemo(() => needsMainCalls(specific), [specific]);
   const restored = React.useMemo(() => callGroups(d.rows.filter(backOnRecording)), [d]);
   const remade = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "resolved" && !backOnRecording(r))), [d]);
-  const wantCalls = groups.length + restored.length + remade.length > 0;
-  const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: wantCalls });
-  const mainCalls = useQuery({ queryKey: ["calls", against], queryFn: () => api.calls(against), enabled: wantMain });
+  const wantCalls = groups.length > 0;
+  const calls = useChargedCalls(runId, against, "y", wantCalls);
+  const mainCalls = useChargedCalls(runId, against, "m", wantMain);
   const prIndex = React.useMemo(() => asIndex(calls.data), [calls.data]);
   const mainIndex = React.useMemo(() => (mainCalls.data ? asIndex(mainCalls.data) : undefined), [mainCalls.data]);
   const { reqs, prRead, mainRead, mainSha } = useResponses(d, runId, against);
   const moved = OUTCOME_ORDER.filter((o) => o !== "same" && o !== "clean").map((o) => [o, reqs.filter((r) => r.outcome === o)] as const).filter(([, rs]) => rs.length > 0);
   const responseRows = d.rows.some((r) => r.address.kind !== "call" && !["inherited", "clean"].includes(deltaFamily(r.bucket)));
-  if (!wantCalls && !responseRows) return null;
+  if (groups.length + restored.length + remade.length === 0 && !responseRows) return null;
   const placeOf = (g: CallGroup) => groups.some((o) => o !== g && o.boundary === g.boundary && o.operation === g.operation) ? undefined : parent;
   // Pending, not loading: a read paused offline has not answered either.
   const readingCalls = wantCalls && calls.isPending;
@@ -223,14 +223,12 @@ export function WhatChanged({ d, runId, against }: { d: Delta; runId: string; ag
       {calls.error && groups.map((g) => <div className="rp-call" key={g.key}><div><div className="mono name">{g.boundary} · {g.operation}</div><div className="where">{g.where}</div></div><div className="n">{g.requests.length} request{g.requests.length === 1 ? "" : "s"}</div></div>)}
       {restored.length > 0 && (
         <Fold title="Calls back on the recording" note={`${restored.length} call${restored.length === 1 ? "" : "s"} where main differs and this PR doesn't`}>
-          {readingCalls && <LoadingLine>Reading the captured calls</LoadingLine>}
-          {restored.map((g) => <SharedCall key={g.key} g={g} calls={prIndex} runId={runId} read={!!calls.data} />)}
+          <UnchargedCalls groups={restored} runId={runId} />
         </Fold>
       )}
       {remade.length > 0 && (
         <Fold title="Calls main leaves out, made differently here" note={`${remade.length} call${remade.length === 1 ? "" : "s"} this PR makes, but not as recorded`}>
-          {readingCalls && <LoadingLine>Reading the captured calls</LoadingLine>}
-          {remade.map((g) => <SharedCall key={g.key} g={g} calls={prIndex} runId={runId} read={!!calls.data} />)}
+          <UnchargedCalls groups={remade} runId={runId} />
         </Fold>
       )}
     </section>
@@ -247,10 +245,22 @@ function SharedCall({ g, calls, runId, read }: { g: CallGroup; calls: CallIndex;
   );
 }
 
-function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: string }) {
-  const groups = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "inherited")), [d]);
+/** Calls the PR is not charged with. Only the run's whole list holds them, so
+ *  this is rendered inside a fold and read once that is opened. */
+function UnchargedCalls({ groups, runId }: { groups: CallGroup[]; runId: string }) {
   const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: groups.length > 0 });
   const index = React.useMemo(() => asIndex(calls.data), [calls.data]);
+  return (
+    <>
+      {calls.error && <p className="err">This run's calls could not be read, so how each was judged isn't shown: {String(calls.error)}</p>}
+      {groups.length > 0 && calls.isPending && <LoadingLine>Reading the captured calls</LoadingLine>}
+      {groups.map((g) => <SharedCall key={g.key} g={g} calls={index} runId={runId} read={!!calls.data} />)}
+    </>
+  );
+}
+
+function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: string }) {
+  const groups = React.useMemo(() => callGroups(d.rows.filter((r) => deltaFamily(r.bucket) === "inherited")), [d]);
   const { reqs, prRead, mainRead, mainSha } = useResponses(d, runId, against);
   const responses = new Set(d.rows.flatMap((r) => (r.address.kind !== "call" && deltaFamily(r.bucket) === "inherited" ? [`${r.address.correlation} ${r.address.request_sequence ?? 0}`] : []))).size;
   const same = reqs.filter((r) => r.outcome === "same");
@@ -259,11 +269,10 @@ function SharedBody({ d, runId, against }: { d: Delta; runId: string; against: s
   return (
     <>
       <p className="hint">Main and this PR differ from the recording in the same way here, so none of it is counted against the PR.</p>
-      {calls.error && <p className="err">This run's calls could not be read, so how each was judged isn't shown: {String(calls.error)}</p>}
       {responses > 0 && prRead.state === "failed" && <p className="err">This PR's responses could not be read, so {responses} response{responses === 1 ? "" : "s"} that differ{responses === 1 ? "s" : ""} the same way on main {responses === 1 ? "isn't" : "aren't"} listed: {prRead.reason}</p>}
       {responses > 0 && mainRead.state === "failed" && <p className="err">Main's responses could not be read, so its values are missing below: {mainRead.reason}</p>}
-      {((groups.length > 0 && calls.isPending) || reading) && <LoadingLine>Reading what differs</LoadingLine>}
-      {groups.map((g) => <SharedCall key={g.key} g={g} calls={index} runId={runId} read={!!calls.data} />)}
+      {reading && <LoadingLine>Reading what differs</LoadingLine>}
+      <UnchargedCalls groups={groups} runId={runId} />
       {!reading && <OutcomeGroup outcome="same" reqs={same} runId={runId} mainSha={mainSha} open={false} />}
       {mixed > 0 && <p className="hint">{mixed} more response{mixed === 1 ? "" : "s"} also differ{mixed === 1 ? "s" : ""} from main, and {mixed === 1 ? "is" : "are"} listed under What changed.</p>}
     </>

@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { Acknowledgement, CallRecord, DeltaRow, api, deltaFamily, deltaUnavailable, runParams } from "../lib/api";
 import { useDebug, withDebug } from "../lib/debug";
-import { Group, callAtAddress, callEvidenceHref, effectiveOf, groupCharged, requestsOf, useAckActions, useAcknowledgements } from "../lib/acknowledge";
+import { Group, callAtAddress, callEvidenceHref, effectiveOf, groupCharged, requestsOf, useAckActions, useAcknowledgements, useChargedCalls } from "../lib/acknowledge";
 import { needsSignIn, useHasRole, useMe } from "../lib/me";
 import { JsonView } from "../components/JsonView";
 
@@ -308,8 +308,8 @@ function CapturedValue({ call, recorded = false }: { call: CallRecord | null; re
 function Example({ g, runId, against }: { g: Group; runId: string; against: string }) {
   const debug = useDebug();
   const r: DeltaRow = g.rows[0];
-  const candidate = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled: r.address.kind === "call" });
-  const baseline = useQuery({ queryKey: ["calls", against], queryFn: () => api.calls(against), enabled: r.address.kind === "call" && !!against });
+  const candidate = useChargedCalls(runId, against, "y", r.address.kind === "call");
+  const baseline = useChargedCalls(runId, against, "m", r.address.kind === "call");
   const candidateCall = callAtAddress(r.address, candidate.data ?? []);
   const baselineCall = callAtAddress(r.address, baseline.data ?? []);
   const candidateHref = callEvidenceHref(runId, r.address, candidate.data ?? []);

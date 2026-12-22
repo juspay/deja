@@ -745,6 +745,47 @@ export function RecordingFidelity({ run, result, paired }: { run: RunRow; result
   );
 }
 
+/** Needs the run's whole call list. With `eager` the page is reading that
+ *  anyway; otherwise it is read when this is opened, and no number is given
+ *  until something has read it. */
+export function AllFindings({ run, eager, onOpen }: { run: RunRow; eager: boolean; onOpen: (f: Finding) => void }) {
+  const runId = run.run_id;
+  const [opened, setOpened] = React.useState(false);
+  const enabled = eager || opened;
+  const calls = useQuery({ queryKey: ["calls", runId], queryFn: () => api.calls(runId), enabled });
+  const https = useQuery({ queryKey: ["httpdiffs", runId], queryFn: () => api.httpDiffs(runId), enabled });
+  const evidence = React.useMemo(
+    () =>
+      evidenceOf({ data: calls.data, error: calls.error }, { data: https.data, error: https.error }),
+    [calls.data, calls.error, https.data, https.error],
+  );
+  const findings = React.useMemo(
+    () => buildFindings(evidence.calls, evidence.https, run.scorecard),
+    [evidence, run.scorecard],
+  );
+  const note = evidence.blocking
+    ? "could not be read"
+    : !evidence.pending
+    ? `${evidence.complete ? "" : "at least "}${findings.length} findings, before main is taken into account`
+    : enabled
+    ? "still reading"
+    : "before main is taken into account";
+  return (
+    <Fold title="Every finding against the recording" note={note} onOpen={() => setOpened(true)}>
+      {evidence.notes.map((n) => (
+        <p className="err" key={n}>
+          {n}
+        </p>
+      ))}
+      {evidence.blocking ? (
+        <p className="err">{evidence.blocking}</p>
+      ) : (
+        <FindingList findings={findings} onOpen={onOpen} emptyText={emptyFindingsText(evidence)} />
+      )}
+    </Fold>
+  );
+}
+
 export default function ReportPage() {
   const { runId = "" } = useParams();
   const debug = useDebug();
@@ -770,17 +811,6 @@ export default function ReportPage() {
   const result = run.data ? resultOf(run.data) : null;
   const scored = !!run.data?.scorecard;
 
-  const calls = useQuery({
-    queryKey: ["calls", runId],
-    queryFn: () => api.calls(runId),
-    enabled: isReplay && scored,
-  });
-  const https = useQuery({
-    queryKey: ["httpdiffs", runId],
-    queryFn: () => api.httpDiffs(runId),
-    enabled: isReplay && scored,
-  });
-
   // A pull request run's delta says which requests hold its own changes. Same
   // query as the delta panel's, so this reads its cache rather than refetching.
   const against = run.data ? runParams(run.data)?.delta_against ?? "" : "";
@@ -792,16 +822,6 @@ export default function ReportPage() {
   const prDelta = !delta.error && delta.data && !("unavailable" in delta.data) ? delta.data : undefined;
 
   const coverage = useChangeCoverage(runId, isReplay && scored && !!against);
-
-  const evidence = React.useMemo(
-    () =>
-      evidenceOf({ data: calls.data, error: calls.error }, { data: https.data, error: https.error }),
-    [calls.data, calls.error, https.data, https.error],
-  );
-  const findings = React.useMemo(
-    () => buildFindings(evidence.calls, evidence.https, run.data?.scorecard),
-    [evidence, run.data?.scorecard],
-  );
 
   // A finding is an anchor into the one execution view — the same
   // `?case=&node=&side=` selection a shared URL carries.
@@ -847,11 +867,6 @@ export default function ReportPage() {
   // being prepared will replace it, unless the scorer could not judge the run at all.
   const none = deltaUnavailable(delta.data);
   const ownResult = !comparing || !!delta.error || (!!none && (!none.pending || result.state === "INCONCLUSIVE"));
-  const findingsNote = evidence.blocking
-    ? "could not be read"
-    : evidence.pending
-    ? "still reading"
-    : `${evidence.complete ? "" : "at least "}${findings.length} findings, before main is taken into account`;
 
   return (
     <div className="report">
@@ -877,20 +892,17 @@ export default function ReportPage() {
               were two tabs answering halves of the same question — "where did
               this go wrong" and "what exactly changed there". They are one
               tree with one detail panel now. */}
-          <details className="rp-fold" id="execution" open={!against || searchParams.has("case")}>
-            <summary>Requests and call graph<span className="note">{graphNote}</span></summary>
-            <div className="body">
-              <UnifiedView
-                runId={runId}
-                scorecard={r.scorecard}
-                delta={prDelta}
-                against={against || undefined}
-                systemName={
-                  typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
-                }
-              />
-            </div>
-          </details>
+          <Fold key={runId} id="execution" title="Requests and call graph" note={graphNote} open={!against || searchParams.has("case")}>
+            <UnifiedView
+              runId={runId}
+              scorecard={r.scorecard}
+              delta={prDelta}
+              against={against || undefined}
+              systemName={
+                typeof r.params.system_under_test === "string" ? r.params.system_under_test : null
+              }
+            />
+          </Fold>
           {prDelta && <AlreadyOnMain d={prDelta} runId={r.run_id} against={against} />}
           <Fold id="checked" title="How this was checked" note={against && coverage.isPending ? <Bar w={180} /> : checkedNote} open={!against}>
             <h3>This run</h3>
@@ -905,22 +917,7 @@ export default function ReportPage() {
               </Fold>
             )}
             {!ownResult && <RecordingFidelity run={r} result={result} paired />}
-            <Fold title="Every finding against the recording" note={findingsNote}>
-              {evidence.notes.map((note) => (
-                <p className="err" key={note}>
-                  {note}
-                </p>
-              ))}
-              {evidence.blocking ? (
-                <p className="err">{evidence.blocking}</p>
-              ) : (
-                <FindingList
-                  findings={findings}
-                  onOpen={openFinding}
-                  emptyText={emptyFindingsText(evidence)}
-                />
-              )}
-            </Fold>
+            <AllFindings key={runId} run={r} eager={!against} onOpen={openFinding} />
             <Fold title="Per request"><CorrelationTable run={r} /></Fold>
             <Fold title="Per boundary"><BoundaryTable run={r} /></Fold>
             <Fold title="How calls were matched to the recording">
