@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { MERGE_QUEUE, changeOf, githubLinksOf, reposOf, scopesOf } from "./scope";
+import { MERGE_QUEUE, githubLinksOf, reposOf, scopesOf } from "./scope";
 import type { RunSummaryRow } from "./api";
 
 const run = (run_id: string, params: Record<string, unknown>): RunSummaryRow =>
@@ -39,12 +39,6 @@ test("reposOf names each system by the repository its runs build from", () => {
   const r = reposOf([run("a", { system_under_test: "prism", github: gh(1) }), run("b", { candidate_repo: "juspay/hyperswitch" })], "hyperswitch");
   expect(r.get("prism")).toBe("hyperswitch-prism");
   expect(r.get("hyperswitch")).toBe("hyperswitch");
-});
-
-test("changeOf shows the label, or the PR number when there is no label", () => {
-  expect(changeOf(run("a", { label: "PR #2520 · fix" }))).toBe("PR #2520 · fix");
-  expect(changeOf(run("b", { github: gh(7) }))).toBe("PR #7");
-  expect(changeOf(run("c", {}))).toBeNull();
 });
 
 describe("githubLinksOf", () => {

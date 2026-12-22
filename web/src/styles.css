@@ -358,50 +358,81 @@ pre.jsonblock.clamped::after { content: ""; position: absolute; left: 0; right: 
    ========================================================================== */
 .pagehead { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); margin-bottom: var(--s4); }
 .pagehead h1 { margin: 0; }
-.systempick { display: flex; gap: var(--s1); flex-wrap: wrap; margin-bottom: var(--s3); }
-.systempick .tab { border: 0; font: inherit; cursor: pointer; }
-.systempick .tab:not(.active):not(:hover) { background: transparent; }
-.systempick .n { color: var(--text-subtle); font-variant-numeric: tabular-nums; margin-left: 4px; }
-.rl-change { color: var(--text); }
 .runfilters { display: flex; align-items: center; gap: var(--s3); margin-bottom: var(--s3); flex-wrap: wrap; }
 .search {
   flex: 1; min-width: 260px; max-width: 520px;
   background: var(--bg); color: var(--text); border: 1px solid var(--border);
   border-radius: var(--r-sm); padding: var(--s2) var(--s3); font: inherit; font-size: var(--fs-13);
 }
-.runlist { border: 1px solid var(--border); border-radius: var(--r-md); overflow-x: auto; overflow-y: hidden; }
-.runlist > .runrow, .runlist > .runrowwrap { min-width: 1214px; }
-.runrow {
-  display: grid; align-items: center;
-  grid-template-columns: 90px 190px minmax(180px, 1.6fr) minmax(130px, 1fr) minmax(110px, 0.8fr) minmax(200px, 2fr) 74px 132px;
-  gap: var(--s3); padding: var(--s2) var(--s3); font-size: var(--fs-12);
-  color: var(--text-muted); text-decoration: none; border-bottom: 1px solid var(--border-muted);
+.runs-bar { position: sticky; top: 48px; z-index: 5; margin: 0 calc(-1 * var(--s2)) var(--s2); padding: 0 var(--s2) var(--s3); background: var(--bg); }
+.runs-bar .cd-subnav { margin-bottom: var(--s3); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.runs-bar .cd-sub { flex: none; margin-bottom: 0; background: none; border-width: 0 0 2px; border-radius: 0; font: inherit; font-size: var(--fs-13); cursor: pointer; }
+.runs-bar .cd-sub.active { font-weight: 600; }
+.runs-narrow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
+.runs-narrow .search { flex: 1 1 380px; max-width: none; min-width: 0; }
+.fold-toggle { display: inline-flex; flex-direction: row; align-items: center; gap: var(--s1); cursor: pointer; }
+.runs-narrow .fold-toggle { margin-left: auto; }
+.chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.pick { background: none; border: 1px solid var(--border); border-radius: 999px; padding: 3px var(--s3); font: inherit; font-size: var(--fs-12); color: var(--text-muted); cursor: pointer; }
+.pick:hover { background: var(--surface-overlay); color: var(--text); }
+.pick[aria-pressed="true"] { background: var(--accent-muted); border-color: var(--accent); color: var(--text); }
+.pick b { font-weight: 600; font-variant-numeric: tabular-nums; margin-left: 2px; }
+
+/* One row per pull request: mark, title and what it is, then its result. */
+.rrlist { border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
+/* The first heading has the card's own edge above it. */
+.rrlist > :first-child { border-top: 0; }
+.rr-day { margin: 0; padding: var(--s4) var(--s4) var(--s2); font-size: var(--fs-12); font-weight: 600; color: var(--text-subtle); border-top: 1px solid var(--border-muted); }
+.rr {
+  --tone: var(--text-subtle); position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; column-gap: var(--s3);
+  padding: var(--s3) var(--s4); border-top: 1px solid var(--border-muted); transition: background var(--t-fast) var(--ease);
 }
-a.runrow:hover { background: var(--surface-overlay); color: var(--text); text-decoration: none; }
-a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* The wrapper is the row now (a <button> may not live inside the <a>), so
-   `:last-child` on the link would match every row and erase every divider. */
-.runrowwrap { position: relative; }
-.runrowwrap:last-child .runrow { border-bottom: 0; }
-/* A baseline folded under the pull request run that names it. */
-.runrowwrap.sub .runrow { padding-top: 2px; padding-bottom: var(--s2); font-size: var(--fs-11); }
-.runrowwrap.sub .runrow .rl-when { padding-left: var(--s3); }
-.runrowwrap:has(+ .runrowwrap.sub) .runrow { border-bottom: 0; }
-.fold-toggle { display: inline-flex; align-items: center; gap: var(--s1); cursor: pointer; }
-.rl-kill {
-  position: absolute; z-index: 1; right: var(--s3); top: 50%; transform: translateY(-50%);
+.rr-day + .rr { border-top: 0; }
+.rr:last-child { border-radius: 0 0 var(--r-lg) var(--r-lg); }
+.rr:not(.skel-run):hover { background: var(--surface-raised); }
+.rr.same, .rr-earlier .same { --mark: "✓"; --tone: var(--green); }
+.rr.accepted, .rr-earlier .accepted { --mark: "✓"; --tone: var(--accent); }
+.rr.review, .rr-earlier .review { --mark: "!"; --tone: var(--amber); }
+.rr.none, .rr-earlier .none { --mark: "×"; --tone: var(--red-fg); }
+.rr.plain, .rr-earlier .plain { --mark: "·"; --tone: var(--text-subtle); }
+.rr-mark { width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; display: grid; place-items: center; font-size: var(--fs-11); font-weight: 700; line-height: 1; color: var(--tone); background: color-mix(in srgb, var(--tone) 16%, transparent); }
+.rr-mark::before { content: var(--mark, ""); }
+.running > .rr-mark, .running .rr-mark { background: none; border: 2px solid var(--border-strong); border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
+.rr-main { min-width: 0; display: grid; gap: var(--s1); align-content: start; }
+.rr-title { font-size: var(--fs-15); font-weight: 500; line-height: 1.35; color: var(--text); text-decoration: none; overflow-wrap: anywhere; }
+.rr-title::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.rr:hover .rr-title { color: var(--accent-hover); text-decoration: none; }
+.rr-title:focus-visible { outline: none; }
+.rr-title:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rr-over { position: relative; z-index: 1; }
+.rr-meta { display: flex; flex-wrap: wrap; gap: 2px var(--s3); font-size: var(--fs-12); color: var(--text-subtle); }
+.rr-meta a { color: inherit; }
+.rr-meta a:hover { color: var(--accent-hover); }
+.rr-meta .linkish { font-size: inherit; }
+.rr-why { margin: 0; font-size: var(--fs-12); line-height: 1.5; color: var(--text-muted); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.rr-side { display: grid; gap: var(--s1); justify-items: end; align-content: start; text-align: right; font-size: var(--fs-13); }
+.rr-outcome { color: var(--text-muted); }
+.review .rr-outcome, .none .rr-outcome { color: var(--tone); }
+.rr-when { font-size: var(--fs-12); color: var(--text-subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rr.main .rr-title { font-size: var(--fs-13); font-weight: 400; color: var(--text-muted); }
+.rr-earlier { position: relative; z-index: 1; grid-column: 2 / -1; list-style: none; margin: var(--s2) 0 0; padding: 0; border-left: 1px solid var(--border); }
+.rr-earlier a { display: grid; grid-template-columns: 18px 84px 170px minmax(0, 1fr) auto; align-items: center; gap: var(--s3); padding: var(--s1) 0 var(--s1) var(--s3); color: var(--text-muted); text-decoration: none; font-size: var(--fs-12); border-radius: var(--r-sm); }
+.rr-earlier a:hover { background: var(--surface-overlay); }
+.rr-earlier .rr-mark { transform: scale(0.8); }
+.rr-earlier .running .rr-mark { transform: none; }
+.rr-earlier .mono, .rr-earlier .rr-why { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rr-empty { margin: 0; padding: var(--s6) var(--s5); text-align: center; border-top: 1px solid var(--border-muted); }
+.rr-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--s3); min-height: 32px; margin: var(--s4) 0; }
+@media (max-width: 720px) {
+  .runs-bar { position: static; }
+  .runs-narrow .search { flex-basis: 100%; }
+  .rr { grid-template-columns: 18px minmax(0, 1fr); row-gap: var(--s1); }
+  .rr-side { grid-column: 2; display: flex; flex-wrap: wrap; gap: 2px var(--s3); text-align: left; font-size: var(--fs-12); }
+  .rr-earlier { grid-column: 1 / -1; }
+  .rr-earlier a { grid-template-columns: 18px auto minmax(0, 1fr) auto; }
+  .rr-earlier .rr-why { display: none; }
 }
-.runrow.runhead {
-  background: var(--surface-raised); color: var(--text-subtle);
-  font-size: var(--fs-11); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600;
-  border-bottom: 1px solid var(--border);
-}
-.runrow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.runrow .num { text-align: right; font-variant-numeric: tabular-nums; }
-.rl-when { color: var(--text-subtle); }
-.rl-said { color: var(--text-muted); }
-.runempty { padding: var(--s5); text-align: center; }
-.runlist + .runfilters { margin-top: var(--s3); }
+@media (prefers-reduced-motion: reduce) { .running > .rr-mark, .running .rr-mark { animation: none; } }
 
 /* ==========================================================================
    WAITING — grey bars in the shape of what is coming, a spinner beside words,
@@ -432,8 +463,6 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 .skel-graph > .tabs > .skel { flex: none; }
 .skel-graph > .tree, .skel-graph > .side { display: grid; gap: var(--s4); align-content: start; padding: var(--s4); border: 1px solid var(--border); border-radius: var(--r-md); }
 .skel-graph > .side > .skel { display: block; }
-.runrow.skel-run { padding-top: var(--s3); padding-bottom: var(--s3); }
-.runrow.skel-run:last-child { border-bottom: 0; }
 .loading-line { display: flex; align-items: center; gap: var(--s2); margin: 0; color: var(--text-subtle); font-size: var(--fs-12); line-height: 1.5; animation: appear 200ms var(--ease) 120ms backwards; }
 .loading-line .slow { color: var(--text-faint); animation: appear 300ms var(--ease) 5s backwards; }
 .spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--border-strong); border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
@@ -646,7 +675,7 @@ dialog.signin .hint { max-width: 36ch; margin: 0 auto var(--s4); }
 .launchbtns { display: flex; gap: var(--s2); }
 
 /* wide layouts */
-main:has(.runlist), main:has(.verdict) { max-width: 1440px; }
+main:has(.verdict) { max-width: 1440px; }
 
 /* ==========================================================================
    RECORDING PICKER + BUCKET INDEX
@@ -1219,8 +1248,6 @@ main:has(.recintro) { max-width: 1440px; }
 .delta-baseline-note { border-left: 3px solid var(--purple); padding-left: var(--s3); margin: 0 0 var(--s3); }
 .delta-baseline-note b { color: var(--purple); }
 .delta-baseline-verdict { margin: calc(-1 * var(--s2)) 0 var(--s3); }
-.runrow > .rl-result { display: flex; flex-direction: column; gap: var(--s1); align-items: flex-start; white-space: normal; }
-.recording-outcome { font-size: var(--fs-11); color: var(--text-muted); }
 .chip.delta { font-size: var(--fs-11); }
 
 /* ==========================================================================
