@@ -405,9 +405,59 @@ a.runrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px;
 /* ==========================================================================
    REPORT
    ========================================================================== */
-.rhead { margin-bottom: var(--s4); }
-.rhead-top { display: flex; align-items: center; gap: var(--s3); margin-bottom: var(--s3); flex-wrap: wrap; }
-.rhead-id { font-family: var(--font-mono); font-size: var(--fs-19); color: var(--text); letter-spacing: -0.01em; }
+/* One readable column; only the open call graph takes the full width. */
+.report > * { max-width: 960px; margin-left: auto; margin-right: auto; }
+.report > .rp-folds { max-width: none; }
+.rp-folds > .rp-fold { max-width: 960px; margin: 0 auto; }
+.rp-folds > #execution[open] { max-width: none; }
+.rhead { margin-bottom: var(--s5); }
+.rhead-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
+.rhead-top h1 { display: block; margin: 0; line-height: 1.3; flex: 1 1 24rem; min-width: 0; overflow-wrap: anywhere; }
+.rhead-actions { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.rhead-sub { display: flex; flex-wrap: wrap; gap: 0 var(--s2); margin-top: var(--s2); color: var(--text-subtle); line-height: 1.6; }
+.rhead-sub > * + *::before { content: "·"; color: var(--text-faint); margin-right: var(--s2); display: inline-block; }
+.linkish { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
+.linkish:hover { background: none; color: var(--accent-hover); text-decoration: underline; }
+
+.rp-verdict { border: 1px solid var(--border-strong); border-radius: var(--r-md); padding: var(--s4); margin-bottom: var(--s5); background: var(--surface); }
+.rp-verdict strong { display: block; font-size: var(--fs-19); font-weight: 600; line-height: 1.35; }
+.rp-verdict p { margin: var(--s2) 0 0; color: var(--text-muted); line-height: 1.5; }
+.rp-verdict.same { background: rgba(63,185,80,0.1); border-color: rgba(63,185,80,0.4); }
+.rp-verdict.same strong { color: var(--green-fg); }
+.rp-verdict.review { background: rgba(210,153,34,0.1); border-color: rgba(210,153,34,0.45); }
+.rp-verdict.review strong { color: var(--amber-fg); }
+.rp-verdict.accepted { background: var(--accent-muted); border-color: rgba(88,166,255,0.4); }
+.rp-verdict.accepted strong { color: var(--accent-hover); }
+.rp-verdict .reach { border-top: 1px solid var(--border-strong); padding-top: var(--s3); margin-top: var(--s3); }
+.rp-verdict .reach b { color: var(--amber-fg); font-weight: 600; }
+
+.rp-changes > h2 { font-size: var(--fs-15); color: var(--text); text-transform: none; letter-spacing: 0; margin: 0 0 var(--s2); }
+.rp-changes > .delta-box { margin-top: var(--s3); }
+.rp-call { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s4); padding: var(--s4) 0 var(--s3); border-top: 1px solid var(--border); }
+.rp-call .name { overflow-wrap: anywhere; }
+.rp-call .name .chip { margin-left: var(--s2); font-family: var(--font-ui); }
+.rp-call .where, .rp-call .also { color: var(--text-subtle); font-size: var(--fs-12); margin-top: var(--s1); line-height: 1.5; overflow-wrap: anywhere; }
+.rp-call .field { font-size: var(--fs-12); padding: 5px var(--s3); margin-top: var(--s2); overflow-wrap: anywhere; }
+.rp-call .field.added { background: var(--diff-add-line); border-left: 3px solid var(--diff-add-edge); }
+.rp-call .field.removed { background: var(--diff-del-line); border-left: 3px solid var(--diff-del-edge); }
+.rp-call .field .on { color: var(--text-subtle); }
+.rp-call .n { text-align: right; white-space: nowrap; line-height: 1.8; }
+.rp-call .rp-fold { border: 0; margin-top: var(--s1); }
+.rp-call .rp-fold > summary { padding: var(--s1) 0; font-weight: 400; font-size: var(--fs-12); color: var(--text-subtle); }
+.rp-requests { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: var(--s1) var(--s3); font-size: var(--fs-12); }
+.rp-requests:has(.hint) { grid-template-columns: 1fr; }
+.rp-requests li { display: flex; gap: var(--s3); }
+
+.rp-folds { margin-top: var(--s5); }
+.rp-fold { border-top: 1px solid var(--border); }
+.rp-folds > .rp-fold:last-child { border-bottom: 1px solid var(--border); }
+.rp-fold > summary { cursor: pointer; padding: var(--s3) 0; font-weight: 500; }
+.rp-fold > summary:hover { color: var(--accent-hover); }
+.rp-fold > summary .note { font-weight: 400; color: var(--text-subtle); margin-left: var(--s2); }
+.rp-fold > .body { padding: 0 0 var(--s4); display: grid; gap: var(--s3); overflow-x: auto; }
+.rp-fold > .body > h3 { margin: var(--s3) 0 0; }
+.rp-fold > .body > .trust { margin: 0; }
+#execution > .body { overflow-x: visible; }
 .rhead-facts { display: flex; flex-wrap: wrap; gap: var(--s5); margin: 0; }
 .rhead-facts > div { display: grid; gap: 2px; min-width: 0; }
 .rhead-facts .by { color: var(--text-subtle); display: inline-block; max-width: 100%; } /* who ran it moves to the next line whole */
@@ -1107,8 +1157,6 @@ button.linkish:hover { text-decoration: underline; }
 .delta-unavailable.warn { border-style: solid; border-color: var(--amber); color: var(--amber-fg); }
 .delta-coverage b { color: var(--amber-fg); font-weight: 600; }
 .delta-legend { color: var(--text-faint); font-size: var(--fs-11); line-height: 1.6; max-width: 80ch; }
-.delta-panel { margin-bottom: var(--s4); }
-.delta-panel h2 { margin-top: 0; }
 .delta-baseline-note { border-left: 3px solid var(--purple); padding-left: var(--s3); margin: 0 0 var(--s3); }
 .delta-baseline-note b { color: var(--purple); }
 .delta-baseline-verdict { margin: calc(-1 * var(--s2)) 0 var(--s3); }
@@ -1119,32 +1167,12 @@ button.linkish:hover { text-decoration: underline; }
 /* ==========================================================================
    COMPARED WITH MAIN — the delta panel in user terms: recording · main · PR
    ========================================================================== */
-.delta-panel { display: grid; gap: var(--s3); margin-bottom: var(--s5); }
-.delta-panel > h2 { margin: 0; }
 .delta-facts { margin: 0; color: var(--text-muted); font-size: var(--fs-12); }
 .delta-facts b { color: var(--text); font-weight: 500; }
 .delta-facts .seal { display: block; color: var(--text-faint); font-size: var(--fs-11); margin-top: 2px; }
 .rchip.good { background: rgba(63,185,80,0.14); color: var(--green-fg); }
 .rchip.bad { background: rgba(248,81,73,0.14); color: var(--red-fg); }
-.delta-headline { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); padding: var(--s3) var(--s4); display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: var(--s3) var(--s5); align-items: center; }
-.delta-headline.tone-good { border-left-color: var(--diff-add-edge); }
-.delta-headline.tone-bad { border-left-color: var(--diff-del-edge); }
-.delta-headline .txt { display: grid; gap: 6px; min-width: 0; }
-.delta-headline .h { font-size: var(--fs-15); color: var(--text); }
-.delta-headline .sub { color: var(--text-muted); font-size: var(--fs-12); }
-.delta-headline .fine { color: var(--text-faint); font-size: var(--fs-11); }
-.delta-headline svg { width: 100%; height: auto; display: block; max-width: 400px; }
-@media (max-width: 860px) { .delta-headline { grid-template-columns: 1fr; } }
-.delta-headline svg text, .delta-glyph text { font-family: var(--font-ui); font-size: 12px; fill: var(--text); }
-.delta-headline svg .lbl { font-size: 10.5px; fill: var(--text-faint); letter-spacing: 0.05em; text-transform: uppercase; }
-.delta-headline svg .small { font-size: 11px; fill: var(--text-muted); font-family: var(--font-mono); }
-.delta-headline svg .node { fill: var(--surface-raised); stroke: var(--border-strong); }
-.delta-headline svg .node.rec { stroke: var(--green); }
-.delta-headline svg .link-diff { stroke: var(--amber); stroke-width: 2; fill: none; }
-.delta-headline svg .link-same { stroke: var(--green); stroke-width: 2; fill: none; }
-.delta-headline svg .mark { font-family: var(--font-mono); font-size: 13px; font-weight: 600; }
-.delta-headline svg .mark.diff { fill: var(--amber-fg); }
-.delta-headline svg .mark.same { fill: var(--green-fg); }
+.delta-glyph text { font-family: var(--font-ui); font-size: 12px; fill: var(--text); }
 .delta-box { border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-raised); }
 .delta-box > .head { list-style: none; cursor: pointer; padding: var(--s2) var(--s4); display: flex; gap: var(--s3); align-items: baseline; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
 .delta-box > .head::-webkit-details-marker { display: none; }
@@ -1237,25 +1265,8 @@ th.col-rec { color: var(--green-fg); } th.col-main { color: #9db0c8; } th.col-pr
 .chip.proposed { background: rgba(210,153,34,0.14); color: var(--amber-fg); }
 .chip.stale { background: rgba(248,81,73,0.14); color: var(--red-fg); }
 .delta-ack { display: grid; gap: var(--s3); }
-/* Boundary changes, one row per shape: the call, where it sits, its lane
-   hint, the kind of change and how many requests; open for the requests. */
-.shape-parent { margin: 0; color: var(--text-muted); }
-.shapes { display: grid; }
-.shape { border-top: 1px solid var(--border); }
-.shape:last-child { border-bottom: 1px solid var(--border); }
-.shape > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr) 130px 100px; gap: var(--s3); align-items: center; padding: var(--s2) 0; }
-.shape > summary::-webkit-details-marker { display: none; }
-.shape > summary:hover { background: var(--surface-overlay); }
-.shape > summary .what { display: grid; gap: 2px; min-width: 0; }
-.shape > summary .what code::before { content: "▸ "; color: var(--text-faint); }
-.shape[open] > summary .what code::before { content: "▾ "; }
-.shape > summary .n { color: var(--text-muted); text-align: right; }
-.shape > table { margin: 0 0 var(--s3) var(--s4); width: calc(100% - var(--s4)); }
 /* What is left to do about the verdict, inside the verdict box. */
-.ack-line { color: var(--text); }
-.ack-line.tone-acknowledged { color: var(--text-muted); }
-/* Supporting evidence below PR impact, one line each until opened. */
-.report-fold { margin-top: var(--s4); }
+.ack-line { color: var(--text-muted); }
 .delta-ack-verdict { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); padding: var(--s3) var(--s4); display: flex; gap: var(--s4); align-items: flex-start; }
 .delta-ack-verdict.tone-good { border-left-color: var(--green); }
 .delta-ack-verdict.tone-acknowledged { border-left-color: var(--accent); }
@@ -1554,10 +1565,3 @@ h1 .beta { font-size: 11px; }
 .cd-dialogbox select, .cd-dialogbox input { width: 100%; }
 .cd-checks { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; font-size: var(--fs-13); }
 
-/* PR evidence precedes recording diagnostics; keep dense boundary addresses readable. */
-.recording-fidelity { margin-bottom: var(--s4); }
-.review-counts { font-size: var(--fs-13); color: var(--text); }
-.boundary-observations td { vertical-align: top; }
-.boundary-observations code, .boundary-observations .hint { overflow-wrap: anywhere; }
-.boundary-observations td:nth-child(2) { max-width: 24rem; }
-.boundary-observations td:nth-child(4) { max-width: 22rem; }

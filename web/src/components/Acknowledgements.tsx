@@ -3,12 +3,12 @@ import { Link } from "react-router-dom";
 import { Delta, RunRow, api, runParams } from "../lib/api";
 import { useActor } from "../lib/me";
 import { useDebug, withDebug } from "../lib/debug";
-import { badgeOf, effectiveOf, groupCharged, requestsOf, useAcknowledgements } from "../lib/acknowledge";
+import { badgeOf, effectiveOf, groupCharged, useAcknowledgements } from "../lib/acknowledge";
 
 /**
  * The two small faces of acknowledgement on the report: the button in the
  * header, with what is waiting for the person looking, and the one line in
- * the "Compared with main" panel. The work itself happens on the acknowledge
+ * the verdict card. The work itself happens on the acknowledge
  * page (`/r/:id/acknowledge`).
  */
 
@@ -45,9 +45,10 @@ export function AcknowledgeButton({ run }: { run: RunRow }) {
   );
 }
 
-/** The one line in the delta panel: where the acknowledgements stand, and
- *  the way to the page. */
-export function AcknowledgeLine({ runId, d }: { runId: string; d: Delta }) {
+/** The one line in the verdict: where the acknowledgements stand, and the way
+ *  to the page. `calls`: how many changed calls the report lists, which can be
+ *  fewer than the shapes the page asks about. */
+export function AcknowledgeLine({ runId, d, calls }: { runId: string; d: Delta; calls?: number }) {
   const debug = useDebug();
   const acks = useAcknowledgements(runId);
   const v = d.verdict;
@@ -85,23 +86,25 @@ export function AcknowledgeLine({ runId, d }: { runId: string; d: Delta }) {
   if (!acks.data) return null;
   const groups = groupCharged(d);
   if (groups.length === 0) return null;
-  const effective = effectiveOf(d);
   const gh = acks.data.github;
-  // Counted in shapes, the unit the acknowledge page works in and the
-  // header button counts, so the page does not say "7" in one place and
-  // "28" in another for the same work.
-  const shapes = (state: string) => groups.filter((g) => g.ack?.state === state).length;
-  const unmarked = groups.filter((g) => !g.ack).length;
+  const effective = effectiveOf(d);
+  const count = (state: string) => groups.filter((g) => g.ack?.state === state).length;
   const unread = v.unread_acknowledgements ?? 0;
-  const text =
-    effective === "acknowledged"
-      ? `Every blocking shape is acknowledged: ${groups.length} in ${requestsOf(groups)} requests. The effective Deja delta is acknowledged.`
-      : `To accept this delta, acknowledge all ${groups.length} blocking shape${groups.length === 1 ? "" : "s"} (${requestsOf(groups)} requests): ${shapes("acknowledged")} acknowledged, ${shapes("proposed")} proposed, ${shapes("stale")} stale, ${unmarked} not yet marked.${unread > 0 ? ` ${unread} acknowledgement${unread === 1 ? "" : "s"} could not be read and did not count.` : ""}`;
+  const n = groups.length;
+  const progress = [
+    count("acknowledged") ? `${count("acknowledged")} acknowledged` : "",
+    count("proposed") ? `${count("proposed")} waiting for a second person` : "",
+    count("stale") ? `${count("stale")} changed since` : "",
+  ].filter(Boolean).join(", ");
+  const text = [
+    progress ? `Of ${n} to acknowledge: ${progress}.` : "If these changes are intended, acknowledge them.",
+    !progress && calls !== undefined && calls !== n ? `The acknowledge page splits them into ${n}.` : "",
+    unread ? `${unread} acknowledgement${unread === 1 ? "" : "s"} could not be read and did not count.` : "",
+  ].filter(Boolean).join(" ");
   return (
-    <span className={`ack-line tone-${effective === "acknowledged" ? "acknowledged" : "todo"}`} title={`PR ${gh.repo}#${gh.pr_number}`}>
-      {text}{" "}
-      <Link to={withDebug(`/r/${runId}/acknowledge`, debug)}>Open the acknowledge page →</Link>
-    </span>
+    <p className="ack-line" title={`PR ${gh.repo}#${gh.pr_number}`}>
+      {effective === "acknowledged" ? "" : `${text} `}
+      <Link to={withDebug(`/r/${runId}/acknowledge`, debug)}>{effective === "acknowledged" ? "See who acknowledged them" : "Open the acknowledge page"}</Link>
+    </p>
   );
 }
-
