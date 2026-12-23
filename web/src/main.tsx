@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import {
   createBrowserRouter,
   Link,
@@ -18,6 +18,7 @@ import "json-diff-kit/dist/viewer.css";
 import "./styles.css";
 import { SIGN_IN_EVENT, actor, api, setActor } from "./lib/api";
 import { loginUrl, useMe } from "./lib/me";
+import { dashboardQueryClient } from "./lib/queryClient";
 import { useSystems } from "./lib/systems";
 import { LoadingBar } from "./components/Skeleton";
 import RecordingsPage from "./pages/RecordingsPage";
@@ -40,9 +41,7 @@ import { PromotePreviewPage, PromotionDiffPage } from "./pages/PromotionPreviewP
 import LoginPage from "./pages/LoginPage";
 
 import BoundaryPolicyPage from "./pages/BoundaryPolicyPage";
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1 } },
-});
+const queryClient = dashboardQueryClient();
 
 /** The identity in the header: the signed-in account when sign-in is on,
  *  a sign-in link when it is on and there is no session, the typed name
