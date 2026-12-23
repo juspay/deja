@@ -143,6 +143,29 @@ struct AuthenticatedActor(String);
 #[derive(Clone, Debug)]
 struct ActorSubject(Option<String>);
 
+/// How long a required store may take to come up; inside the liveness window.
+const STORE_WAIT: Duration = Duration::from_secs(30);
+const STORE_RETRY_EVERY: Duration = Duration::from_secs(2);
+
+/// Connects the store: once, or retrying until `wait` runs out.
+async fn connect_store(url: &str, wait: Option<Duration>) -> Result<Store, String> {
+    let Some(wait) = wait else {
+        return Store::connect(url).await.map_err(|err| err.to_string());
+    };
+    let mut last = String::from("no attempt finished");
+    let attempts = async {
+        loop {
+            match Store::connect(url).await {
+                Ok(store) => return store,
+                Err(err) => last = err.to_string(),
+            }
+            tokio::time::sleep(STORE_RETRY_EVERY).await;
+        }
+    };
+    let connected = tokio::time::timeout(wait, attempts).await;
+    connected.map_err(|_| format!("{last} (gave up after {}s)", wait.as_secs()))
+}
+
 #[tokio::main]
 async fn main() {
     // rustls 0.23 refuses to auto-select a CryptoProvider when both aws-lc-rs
@@ -184,17 +207,21 @@ async fn main() {
     // before the store, whose migration lock has no timeout.
     evict_cached_artifacts(&root, "", LocalArtifacts::of(&executor));
 
-    // Optional Postgres store: dashboard state, stage history, audit. Runs
-    // still execute without it (file-backed worker state); store-backed
-    // surfaces return 503 until it is up (demo/lib.sh boots the orchestrator
-    // pg).
+    // Postgres store: dashboard state, stage history, audit. Optional for the
+    // localhost default (file-only, store-backed surfaces 503); required once
+    // DEJA_DB_URL is set, so a slow store means waiting, then a restart.
     let noise_store_configured = std::env::var_os("DEJA_DB_URL").is_some();
     let db_url =
         std::env::var("DEJA_DB_URL").unwrap_or_else(|_| deja_store::DEFAULT_DB_URL.to_string());
-    let store = match Store::connect(&db_url).await {
+    let wait = noise_store_configured.then_some(STORE_WAIT);
+    let store = match connect_store(&db_url, wait).await {
         Ok(s) => {
             eprintln!("deja-orchestrator: store connected + migrated ({db_url})");
             Some(Arc::new(s))
+        }
+        Err(err) if noise_store_configured => {
+            eprintln!("deja-orchestrator: refusing to start: store unavailable ({db_url}): {err}");
+            std::process::exit(1);
         }
         Err(err) => {
             eprintln!(
@@ -7149,6 +7176,25 @@ mod tests {
             gone.get("live").is_none(),
             "a missing live file adds nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_required_store_retries_until_its_wait_then_fails() {
+        // One attempt fails at the 5s acquire timeout; a 6s wait must outlast it.
+        let started = std::time::Instant::now();
+        let err = connect_store(
+            "postgres://deja:deja@127.0.0.1:1/deja",
+            Some(Duration::from_secs(6)),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_secs(6),
+            "must keep trying past a failed attempt"
+        );
+        assert!(!err.starts_with("no attempt finished"), "{err}");
+        assert!(err.contains("gave up after 6s"), "{err}");
     }
 
     #[tokio::test]
