@@ -89,7 +89,22 @@ describe("the runs list", () => {
     const none = render("/runs?show=none");
     expect(rowsIn(none)).toBe(1);
     expect(none).toContain("the pod was lost");
-    expect(render("/runs?show=review")).toContain("Nothing with this result in the ");
+  });
+
+  it("has the server find a result, and says there is none only once nothing is left to read", () => {
+    const asked = () => (vi.mocked(useQuery).mock.calls.at(-1)![0].queryKey as unknown[])[2];
+    loaded([]);
+    expect(render("/runs?show=review")).toContain("No runs with this result.");
+    expect(asked()).toEqual({ system: "", q: "", limit: 50, result: "review", main: false });
+    render("/runs?show=none&baselines=rows&system=example-system");
+    expect(asked()).toMatchObject({ system: "example-system", result: "none", main: true });
+    // A word that is no filter is not sent, and hides nothing.
+    render("/runs?show=anything");
+    expect(asked()).toEqual({ system: "", q: "", limit: 50 });
+    loaded([row], "next-position");
+    expect(render("/runs?show=review")).not.toContain("No runs with this result.");
+    loaded([pr("a", { delta_verdict: "fail" })]);
+    expect(render("/runs?show=review")).toContain("every match");
   });
 
   it("leaves out main's runs that serve a run on the page, and lists them on request", () => {
@@ -129,6 +144,10 @@ describe("one growing list", () => {
     const list = withNewest(page("cxba", "aftera"), fresh);
     expect(ids(list)).toBe("cba");
     expect(list.rows[0].state).toBe("failed");
+  });
+  it("lets go of a run that no longer matches, when the newest page is all there is", () => {
+    expect(ids(withNewest(page("cba"), page("cb")))).toBe("cb");
+    expect(ids(withNewest(page("a"), page("")))).toBe("");
   });
   it("starts again rather than hide a gap, or when nothing older was read", () => {
     expect(withNewest(page("ba", "aftera"), page("zyx", "afterx"))).toEqual(page("zyx", "afterx"));

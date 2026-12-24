@@ -167,6 +167,128 @@ const RUN_SUMMARY_SELECT: &str =
                     failure, expectation, created_by, created_at,
                     started_at, finished_at, delta_verdict";
 
+/// The results the run list can be narrowed to, as `outcomeOf` in the dashboard
+/// (`web/src/lib/runlist.ts`) names them. The two must agree: the dashboard
+/// applies its own rule to whatever this one lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunListResult {
+    /// It differs from main, and nobody has acknowledged that.
+    Review,
+    /// It has no answer: it failed, or it could not be judged or compared.
+    NoResult,
+    /// It has not finished.
+    Running,
+}
+
+impl RunListResult {
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Review, Self::NoResult, Self::Running]
+            .into_iter()
+            .find(|r| r.as_str() == word)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::NoResult => "none",
+            Self::Running => "running",
+        }
+    }
+}
+
+/// Which results to list, and whether main's runs may stand on their own.
+#[derive(Debug, Clone, Copy)]
+pub struct RunListFilter {
+    pub result: RunListResult,
+    pub with_main: bool,
+}
+
+/// Every run, with the list it belongs on and whether any run is measured
+/// against it. `$1` is the deployment's default system.
+const LISTED_RUNS: &str = "SELECT r.*,
+            COALESCE(d.has_queue OR d.has_pr, false) AS has_dependents,
+            CASE WHEN starts_with(COALESCE(r.params ->> 'label', ''), 'MQ · ')
+                OR (COALESCE(d.has_queue, false) AND NOT COALESCE(d.has_pr, false))
+            THEN 'merge-queue'
+            ELSE COALESCE(NULLIF(r.params ->> 'system_under_test', ''), $1)
+            END AS list_scope
+     FROM replay_runs r LEFT JOIN LATERAL (
+         SELECT bool_or(starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_queue,
+             bool_or(NOT starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_pr
+         FROM replay_runs
+         WHERE params ->> 'delta_against' = r.run_id
+     ) d ON true";
+
+/// Whether `run`, a row of [`LISTED_RUNS`], is on the list `$2` and matches the
+/// search `$3`.
+fn on_list(run: &str) -> String {
+    format!(
+        "($2::text IS NULL OR {run}.list_scope = $2)
+         AND ($3::text IS NULL OR strpos(lower(concat_ws(' ',
+            {run}.run_id, {run}.recording_id, {run}.candidate::text, {run}.created_by,
+            {run}.failure ->> 'message', {run}.scorecard #>> '{{verdict,reason}}',
+            {run}.expectation, {run}.params ->> 'label', {run}.params #>> '{{github,pr_number}}',
+            {run}.params ->> 'delta_against', {run}.list_scope)), lower($3)) > 0)"
+    )
+}
+
+/// `run`'s own [`RunListResult`], or NULL for a result the list has no filter
+/// for. Read from the `verdict` column, never the scorecard it was written
+/// with: a rare result is looked for in the whole table, and scorecards are
+/// most of its bytes.
+fn own_result(run: &str) -> String {
+    format!(
+        "CASE WHEN lower({run}.state) NOT IN ('completed', 'failed') THEN 'running'
+              WHEN lower({run}.state) = 'failed' THEN 'none'
+              WHEN {run}.mode <> 'replay' THEN NULL
+              WHEN {run}.verdict IS NULL OR {run}.verdict = 'inconclusive' THEN 'none'
+              WHEN COALESCE({run}.params ->> 'delta_against', '') = ''
+                OR {run}.params ->> 'purpose' = 'baseline' THEN NULL
+              WHEN {run}.delta_verdict = 'fail' THEN 'review'
+              WHEN {run}.delta_verdict IN ('pass', 'acknowledged') THEN NULL
+              ELSE 'none' END"
+    )
+}
+
+/// The result of the list row `run` is part of. A pull request's runs share a
+/// row and its newest run speaks for all of them, so an old difference stops
+/// matching once a newer run is clean, and a match brings the whole row.
+fn row_result(run: &str) -> String {
+    format!(
+        "CASE WHEN {run}.params -> 'github' ->> 'repo' IS NULL
+                OR {run}.params -> 'github' ->> 'pr_number' IS NULL THEN {own}
+              ELSE (SELECT {newest} FROM ({LISTED_RUNS}) newest
+                    WHERE newest.params -> 'github' ->> 'repo' = {run}.params -> 'github' ->> 'repo'
+                      AND newest.params -> 'github' ->> 'pr_number' = {run}.params -> 'github' ->> 'pr_number'
+                      AND newest.params ->> 'purpose' IS DISTINCT FROM 'baseline'
+                      AND starts_with(COALESCE(newest.params ->> 'label', ''), 'MQ · ')
+                        = starts_with(COALESCE({run}.params ->> 'label', ''), 'MQ · ')
+                      AND {listed}
+                    ORDER BY newest.created_at DESC, newest.run_id DESC LIMIT 1) END",
+        own = own_result(run),
+        newest = own_result("newest"),
+        listed = on_list("newest"),
+    )
+}
+
+/// Whether the list row `run` is part of has the result `$7`. One of main's
+/// runs comes only beside a run it is named by, unless the list shows main's
+/// runs or nothing names it: otherwise main's own failures would fill the list.
+fn has_result(run: &str, with_main: bool) -> String {
+    format!(
+        "CASE WHEN {run}.params ->> 'purpose' = 'baseline' THEN
+                {own} = $7 AND ({with_main} OR NOT {run}.has_dependents OR EXISTS (
+                    SELECT 1 FROM ({LISTED_RUNS}) named_by
+                    WHERE named_by.params ->> 'delta_against' = {run}.run_id
+                      AND {listed} AND {named_by} = $7))
+              ELSE {row} = $7 END",
+        own = own_result(run),
+        listed = on_list("named_by"),
+        named_by = row_result("named_by"),
+        row = row_result(run),
+    )
+}
+
 /// A run that has NOT reached a terminal state — the k8s reconciler's work
 /// list. Minimal by design: the reconciler only needs the id (to correlate
 /// with its Job), the current state (for log context), and how old the run is
@@ -1862,43 +1984,32 @@ impl Store {
         default_system: &str,
         system: Option<&str>,
         search: Option<&str>,
+        filter: Option<RunListFilter>,
         cursor: Option<&RunListCursor>,
         limit: i64,
     ) -> Result<Vec<RunSummaryRow>, sqlx::Error> {
+        let listed = on_list("run");
+        let with_result = filter
+            .map(|f| format!("AND {}", has_result("run", f.with_main)))
+            .unwrap_or_default();
         let query = format!(
-            "WITH scoped AS (
-                SELECT r.*,
-                    CASE WHEN starts_with(COALESCE(r.params ->> 'label', ''), 'MQ · ')
-                        OR (COALESCE(d.has_queue, false) AND NOT COALESCE(d.has_pr, false))
-                    THEN 'merge-queue'
-                    ELSE COALESCE(NULLIF(r.params ->> 'system_under_test', ''), $1)
-                    END AS list_scope
-                FROM replay_runs r LEFT JOIN LATERAL (
-                    SELECT bool_or(starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_queue,
-                        bool_or(NOT starts_with(COALESCE(params ->> 'label', ''), 'MQ · ')) AS has_pr
-                    FROM replay_runs
-                    WHERE params ->> 'delta_against' = r.run_id
-                ) d ON true
-             )
-             {RUN_SUMMARY_SELECT} FROM scoped
-             WHERE ($2::text IS NULL OR list_scope = $2)
-               AND ($3::text IS NULL OR strpos(lower(concat_ws(' ',
-                    run_id, recording_id, candidate::text, created_by,
-                    failure ->> 'message', scorecard #>> '{{verdict,reason}}',
-                    expectation, params ->> 'label', params #>> '{{github,pr_number}}',
-                    params ->> 'delta_against', list_scope)), lower($3)) > 0)
+            "{RUN_SUMMARY_SELECT} FROM ({LISTED_RUNS}) run
+             WHERE {listed}
                AND ($4::timestamptz IS NULL OR (created_at, run_id) < ($4, $5))
+               {with_result}
              ORDER BY created_at DESC, run_id DESC LIMIT $6"
         );
-        let rows = sqlx::query(&query)
+        let mut rows = sqlx::query(&query)
             .bind(default_system)
             .bind(system)
             .bind(search)
             .bind(cursor.map(|c| c.created_at))
             .bind(cursor.map(|c| c.run_id.as_str()))
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+            .bind(limit);
+        if let Some(filter) = filter {
+            rows = rows.bind(filter.result.as_str());
+        }
+        let rows = rows.fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(run_summary_row).collect())
     }
 
@@ -2787,7 +2898,7 @@ mod tests {
                 .bind(format!("{prefix}-{name}")).bind(&system).execute(&store.pool).await.unwrap();
         }
         let first = store
-            .page_run_summaries("default", Some(&system), None, None, 2)
+            .page_run_summaries("default", Some(&system), None, None, None, 2)
             .await
             .unwrap();
         assert_eq!(
@@ -2799,13 +2910,13 @@ mod tests {
             run_id: first[1].run_id.clone(),
         };
         let second = store
-            .page_run_summaries("default", Some(&system), None, Some(&cursor), 2)
+            .page_run_summaries("default", Some(&system), None, None, Some(&cursor), 2)
             .await
             .unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].run_id, format!("{prefix}-a"));
         let searched = store
-            .page_run_summaries("default", None, Some(&format!("{prefix}-a")), None, 2)
+            .page_run_summaries("default", None, Some(&format!("{prefix}-a")), None, None, 2)
             .await
             .unwrap();
         assert_eq!(searched.len(), 1);
@@ -2830,7 +2941,14 @@ mod tests {
         // Looking up just the baseline must still see the off-page dependent.
         // The search also finds the dependent itself, which names the baseline.
         let queue_page = store
-            .page_run_summaries("default", Some("merge-queue"), Some(&baseline), None, 2)
+            .page_run_summaries(
+                "default",
+                Some("merge-queue"),
+                Some(&baseline),
+                None,
+                None,
+                2,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -2854,7 +2972,7 @@ mod tests {
             .await
             .unwrap();
         let shared = store
-            .page_run_summaries("default", Some(&system), Some(&baseline), None, 3)
+            .page_run_summaries("default", Some(&system), Some(&baseline), None, None, 3)
             .await
             .unwrap();
         assert_eq!(
@@ -2876,7 +2994,7 @@ mod tests {
             .await
             .unwrap();
         let default_page = store
-            .page_run_summaries(&system, Some(&system), Some(&legacy), None, 1)
+            .page_run_summaries(&system, Some(&system), Some(&legacy), None, None, 1)
             .await
             .unwrap();
         assert_eq!(
@@ -2884,6 +3002,298 @@ mod tests {
             1,
             "legacy rows use the deployment default"
         );
+        sqlx::query("DELETE FROM replay_runs WHERE starts_with(run_id, $1)")
+            .bind(&prefix)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    /// A result is a list row's, so it is its newest run's: matching brings the
+    /// row's older runs along, and a run that was replaced no longer matches.
+    #[tokio::test]
+    async fn run_history_filters_by_the_result_each_row_stands_at() {
+        use super::RunListResult::{NoResult, Review, Running};
+        let Some(store) = store_under_test().await else {
+            eprintln!("skipped: DEJA_TEST_DB_URL is not set");
+            return;
+        };
+        let prefix = unique("history-result");
+        let system = format!("{prefix}-sys");
+        let id = |name: &str| format!("{prefix}-{name}");
+        // (name, pull request, queued, baseline, state, verdict, delta verdict),
+        // oldest first. `main*` are baselines.
+        type Run<'a> = (
+            &'a str,
+            Option<u32>,
+            bool,
+            Option<&'a str>,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let done = "completed";
+        let fixture: [Run<'_>; 20] = [
+            ("main", None, false, None, done, Some("fail"), None),
+            ("main-died", None, false, None, "failed", None, None),
+            ("main-unused", None, false, None, "failed", None, None),
+            ("main-replaced", None, false, None, "failed", None, None),
+            (
+                "fixed-old",
+                Some(1),
+                false,
+                Some("main"),
+                done,
+                Some("fail"),
+                Some("fail"),
+            ),
+            (
+                "fixed-new",
+                Some(1),
+                false,
+                Some("main"),
+                done,
+                Some("pass"),
+                Some("pass"),
+            ),
+            (
+                "broke-old",
+                Some(2),
+                false,
+                Some("main"),
+                done,
+                Some("pass"),
+                Some("pass"),
+            ),
+            (
+                "broke-new",
+                Some(2),
+                false,
+                Some("main"),
+                done,
+                Some("fail"),
+                Some("fail"),
+            ),
+            (
+                "queued-run",
+                Some(1),
+                true,
+                Some("main"),
+                done,
+                Some("fail"),
+                Some("fail"),
+            ),
+            (
+                "accepted",
+                Some(3),
+                false,
+                Some("main"),
+                done,
+                Some("fail"),
+                Some("acknowledged"),
+            ),
+            (
+                "died",
+                Some(4),
+                false,
+                Some("main-died"),
+                "failed",
+                None,
+                Some("refused"),
+            ),
+            (
+                "retried-old",
+                Some(5),
+                false,
+                Some("main-replaced"),
+                "failed",
+                None,
+                None,
+            ),
+            (
+                "retried-new",
+                Some(5),
+                false,
+                Some("main"),
+                done,
+                Some("pass"),
+                Some("pass"),
+            ),
+            (
+                "unsure",
+                Some(6),
+                false,
+                Some("main"),
+                done,
+                Some("inconclusive"),
+                Some("fail"),
+            ),
+            (
+                "refused",
+                Some(7),
+                false,
+                Some("main"),
+                done,
+                Some("pass"),
+                Some("refused"),
+            ),
+            (
+                "uncompared",
+                Some(8),
+                false,
+                Some("main"),
+                done,
+                Some("pass"),
+                None,
+            ),
+            ("unscored", None, false, Some("main"), done, None, None),
+            ("by-hand", None, false, None, done, Some("fail"), None),
+            (
+                "by-hand-review",
+                None,
+                false,
+                Some("main"),
+                done,
+                Some("fail"),
+                Some("fail"),
+            ),
+            (
+                "moving",
+                Some(9),
+                false,
+                Some("main"),
+                "pending",
+                None,
+                None,
+            ),
+        ];
+        for (minute, (name, pr, queued, against, state, verdict, delta)) in
+            fixture.iter().enumerate()
+        {
+            let mut params = serde_json::json!({ "system_under_test": system });
+            if let Some(pr) = pr {
+                params["github"] = serde_json::json!({ "repo": prefix, "pr_number": pr });
+                let queue = if *queued { "MQ · " } else { "" };
+                params["label"] = serde_json::json!(format!("{queue}PR #{pr}"));
+            }
+            if let Some(against) = against {
+                params["delta_against"] = serde_json::json!(id(against));
+            }
+            if name.starts_with("main") {
+                params["purpose"] = serde_json::json!("baseline");
+            }
+            sqlx::query(
+                "INSERT INTO replay_runs
+                    (run_id, mode, params, state, verdict, delta_verdict, created_at)
+                 VALUES ($1, 'replay', $2, $3, $4, $5,
+                    '2002-01-01Z'::timestamptz + make_interval(mins => $6))",
+            )
+            .bind(id(name))
+            .bind(&params)
+            .bind(state)
+            .bind(verdict)
+            .bind(delta)
+            .bind(minute as i32)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        let page = |result, with_main: bool, scope: &str, search: String| {
+            let (store, scope) = (&store, scope.to_owned());
+            async move {
+                let filter = super::RunListFilter { result, with_main };
+                store
+                    .page_run_summaries(
+                        "default",
+                        Some(scope.as_str()).filter(|s| !s.is_empty()),
+                        Some(&search),
+                        Some(filter),
+                        None,
+                        100,
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.run_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ids = |names: &[&str]| names.iter().map(|n| id(n)).collect::<Vec<_>>();
+
+        assert_eq!(
+            page(Review, false, &system, prefix.clone()).await,
+            ids(&["by-hand-review", "broke-new", "broke-old"]),
+            "a PR whose newest run is clean is left out, and a match keeps its older runs"
+        );
+        assert_eq!(
+            page(Review, false, "merge-queue", prefix.clone()).await,
+            ids(&["queued-run"]),
+            "a PR's merge-queue runs are a row of their own"
+        );
+        assert_eq!(
+            page(Review, false, "", prefix.clone()).await,
+            ids(&["by-hand-review", "queued-run", "broke-new", "broke-old"]),
+            "on the list of every system too: a newer queue run does not speak for the PR's row"
+        );
+        let without_main = [
+            "unscored",
+            "uncompared",
+            "refused",
+            "unsure",
+            "died",
+            "main-unused",
+            "main-died",
+        ];
+        assert_eq!(
+            page(NoResult, false, &system, prefix.clone()).await,
+            ids(&without_main),
+            "main's failed run comes beside the run it explains, or when nothing names it"
+        );
+        assert_eq!(
+            page(NoResult, true, &system, prefix.clone()).await,
+            ids(&[
+                "unscored",
+                "uncompared",
+                "refused",
+                "unsure",
+                "died",
+                "main-replaced",
+                "main-unused",
+                "main-died",
+            ]),
+            "asked for main's runs, the list has every one of them with this result"
+        );
+        assert_eq!(
+            page(Running, false, &system, prefix.clone()).await,
+            ids(&["moving"])
+        );
+        assert_eq!(
+            page(Review, false, &system, id("fixed-old")).await,
+            ids(&["fixed-old"]),
+            "a search that finds only the older run shows that run's own result"
+        );
+
+        // Pages hold matches only, and together hold every one of them once.
+        let filter = Some(super::RunListFilter {
+            result: NoResult,
+            with_main: false,
+        });
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let rows = store
+                .page_run_summaries("default", Some(&system), None, filter, cursor.as_ref(), 3)
+                .await
+                .unwrap();
+            let Some(last) = rows.last() else { break };
+            cursor = Some(super::RunListCursor {
+                created_at: last.created_at,
+                run_id: last.run_id.clone(),
+            });
+            paged.extend(rows.into_iter().map(|r| r.run_id));
+        }
+        assert_eq!(paged, ids(&without_main));
+
         sqlx::query("DELETE FROM replay_runs WHERE starts_with(run_id, $1)")
             .bind(&prefix)
             .execute(&store.pool)
@@ -2937,7 +3347,14 @@ mod tests {
             let store = &store;
             async move {
                 store
-                    .page_run_summaries("default", system.as_deref(), Some(&search), None, 100)
+                    .page_run_summaries(
+                        "default",
+                        system.as_deref(),
+                        Some(&search),
+                        None,
+                        None,
+                        100,
+                    )
                     .await
                     .unwrap()
                     .into_iter()

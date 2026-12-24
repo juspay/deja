@@ -2298,6 +2298,11 @@ async fn v1_list_runs(State(st): State<AppState>) -> Response {
 struct RunPageQuery {
     system: Option<String>,
     q: Option<String>,
+    /// Only the list's rows with this result; see [`deja_store::RunListResult`].
+    result: Option<String>,
+    /// With `result`: also main's own runs with it, not only those beside a match.
+    #[serde(default)]
+    main: bool,
     cursor: Option<String>,
     limit: Option<u16>,
 }
@@ -2330,6 +2335,14 @@ async fn v1_run_page(
     if system.is_some_and(|s| s.len() > 256) || search.is_some_and(|s| s.len() > 512) {
         return error_resp(400, "run history filter is too long");
     }
+    let filter = match q.result.as_deref().map(deja_store::RunListResult::parse) {
+        None => None,
+        Some(Some(result)) => Some(deja_store::RunListFilter {
+            result,
+            with_main: q.main,
+        }),
+        Some(None) => return error_resp(400, "unknown run result; use review, none or running"),
+    };
     let limit = i64::from(q.limit.unwrap_or(50).clamp(1, 100));
     let store = match require_store(&st) {
         Ok(s) => s,
@@ -2340,6 +2353,7 @@ async fn v1_run_page(
             deja_orchestrator::default_system(),
             system,
             search,
+            filter,
             cursor.as_ref(),
             limit + 1,
         )
@@ -7262,7 +7276,15 @@ mod tests {
             get_json(state.clone(), "/api/v1/runs/page?cursor=invalid".into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(error_of(&body).contains("cursor"));
-        let (status, body) = get_json(state, "/api/v1/runs/page?system=example".into()).await;
+        let (status, body) =
+            get_json(state.clone(), "/api/v1/runs/page?result=unheard-of".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error_of(&body).contains("result"));
+        let (status, body) = get_json(
+            state,
+            "/api/v1/runs/page?system=example&result=review&main=true".into(),
+        )
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             error_of(&body).contains("store unavailable"),
