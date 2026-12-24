@@ -150,7 +150,16 @@ export type RunPage = {
   next_cursor: string | null;
 };
 
-export type RunPageQuery = { system?: string; q?: string; cursor?: string; limit?: number };
+export type RunPageQuery = {
+  system?: string;
+  q?: string;
+  /** Only rows whose newest run has this result: a key of `FILTERS`. */
+  result?: string;
+  /** With `result`: main's own runs too, not only those beside a match. */
+  main?: boolean;
+  cursor?: string;
+  limit?: number;
+};
 
 export type SessionManifest = {
   status: string;

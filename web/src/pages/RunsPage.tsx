@@ -9,7 +9,7 @@ import { KillRun } from "../components/KillRun";
 import { useSystems } from "../lib/systems";
 import { MERGE_QUEUE, githubLinksOf } from "../lib/scope";
 import { titleOf } from "../lib/prReport";
-import { FILTERS, dayOf, groupRuns, outcomeOf, withNewest, withOlder, type RunGroup } from "../lib/runlist";
+import { FILTERS, dayOf, groupRuns, outcomeOf, readAgain, withNewest, withOlder, type RunGroup } from "../lib/runlist";
 
 function ago(iso: string): string {
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -94,9 +94,6 @@ function RunItem({ group, byId, runsUrl, scope }: { group: RunGroup; byId: Map<s
   );
 }
 
-/** How many runs a result filter reads by itself before it asks. */
-const FILTER_READS = 500;
-
 export default function RunsPage() {
   const debug = useDebug();
   const [params, setParams] = useSearchParams();
@@ -113,15 +110,21 @@ export default function RunsPage() {
     else next.delete(key);
     setParams(next, { replace });
   };
-  const query = { system: scope, q: search, limit: 50 };
+  const withMain = params.get("baselines") === "rows";
+  const show = params.get("show") ?? "";
+  const filter = Object.entries(FILTERS).find(([key]) => key === show)?.[1];
+  const query = { system: scope, q: search, limit: 50, ...(filter && { result: show, main: withMain }) };
   const queryKey = ["runs", "list", query];
   const qc = useQueryClient();
-  // One growing list. The refresh reads only the newest page and joins it on.
+  // One growing list. The refresh reads only the newest page and joins it on,
+  // unless a filter is on: then runs can leave it anywhere.
   const runs = useQuery({
     queryKey,
     queryFn: async () => {
+      const list = () => qc.getQueryData<RunPage>(queryKey);
+      if (filter) return readAgain((cursor) => api.runsPage({ ...query, cursor }), () => list()?.rows.length ?? 0);
       const newest = await api.runsPage(query);
-      return withNewest(qc.getQueryData<RunPage>(queryKey), newest);
+      return withNewest(list(), newest);
     },
     enabled: q === search,
     refetchInterval: 5000,
@@ -144,20 +147,16 @@ export default function RunsPage() {
   const loading = q !== search || runs.isLoading;
   const rows = loading ? [] : runs.data?.rows ?? [];
   const byId = new Map(rows.map((r) => [r.run_id, r]));
-  const withMain = params.get("baselines") === "rows";
   const groups = groupRuns(rows, withMain);
   const outcomes = new Map(groups.map((g) => [g.key, outcomeOf(g.head, byId.get(runParams(g.head)?.delta_against ?? ""))]));
   // Filters and their counts go by each row's newest run: what stands now.
-  const show = params.get("show") ?? "";
-  const filter = Object.entries(FILTERS).find(([key]) => key === show)?.[1];
   const shown = filter ? groups.filter((g) => filter.has(outcomes.get(g.key)!)) : groups;
   const runsUrl = `/runs${params.size ? `?${params}` : ""}`;
 
   const cursor = loading ? null : runs.data?.next_cursor ?? null;
   const more = () => { if (cursor && !older.isPending) readOlder({ queryKey, query, cursor }); };
-  // Reaching the end reads on. A filter that finds little would keep the end in
-  // view and read all of history, so past a point it waits to be asked.
-  const auto = !!cursor && !older.isPending && !older.isError && (!filter || rows.length < FILTER_READS);
+  // Reaching the end reads on.
+  const auto = !!cursor && !older.isPending && !older.isError;
   const end = useRef<HTMLDivElement>(null);
   const latest = useRef(more);
   latest.current = more;
@@ -167,7 +166,7 @@ export default function RunsPage() {
     seen.observe(end.current);
     return () => seen.disconnect();
   }, [auto, cursor]);
-  useEffect(() => forgetOlder(), [scope, search, forgetOlder]);
+  useEffect(() => forgetOlder(), [scope, search, show, withMain, forgetOlder]);
 
   return (
     <>
@@ -235,11 +234,10 @@ export default function RunsPage() {
           </div>
         ))}
 
-        {!loading && !runs.error && shown.length === 0 && (
+        {!loading && !runs.error && !cursor && shown.length === 0 && (
           <p className="hint rr-empty">
-            {rows.length === 0
-              ? <>{search ? "No run matches this search." : "No runs here yet."} <Link to={withDebug("/", debug)}>Start one</Link></>
-              : <>Nothing with this result in the {rows.length} newest runs.</>}
+            {filter ? "No runs with this result."
+              : <>{search ? "No run matches this search." : "No runs here yet."} <Link to={withDebug("/", debug)}>Start one</Link></>}
           </p>
         )}
       </section>
@@ -249,7 +247,7 @@ export default function RunsPage() {
           {older.isPending ? <LoadingLine>Loading older runs</LoadingLine>
             : older.isError ? <><span className="err">Could not load older runs.</span> <button className="btn" onClick={more}>Try again</button></>
             : cursor ? <button className="btn" onClick={more}>Load older runs</button>
-            : <span className="hint">{search || scope ? "That's every match." : "That's every run."}</span>}
+            : <span className="hint">{search || scope || filter ? "That's every match." : "That's every run."}</span>}
           {cursor && <span className="hint">{rows.length} runs read, back to {new Date(rows[rows.length - 1].created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span>}
         </div>
       )}

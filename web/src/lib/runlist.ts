@@ -47,9 +47,11 @@ export function outcomeOf(run: RunSummaryRow, baseline?: RunSummaryRow): Outcome
 /**
  * The list read so far, with a fresh newest page put on top. The two are joined
  * at the page's last run; when the list doesn't hold it, there may be runs
- * between them that nobody read, so the page starts the list again.
+ * between them that nobody read, so the page starts the list again. A page with
+ * nothing after it is the whole list: what it leaves out no longer matches.
  */
 export function withNewest(list: RunPage | undefined, page: RunPage): RunPage {
+  if (!page.next_cursor) return page;
   const at = list?.rows.findIndex((r) => r.run_id === page.rows.at(-1)?.run_id) ?? -1;
   const rest = at < 0 ? [] : list!.rows.slice(at + 1);
   return rest.length ? { rows: [...page.rows, ...rest], next_cursor: list!.next_cursor } : page;
@@ -60,6 +62,19 @@ export function withOlder(list: RunPage | undefined, cursor: string, page: RunPa
   if (list?.next_cursor !== cursor) return list;
   const have = new Set(list.rows.map((r) => r.run_id));
   return { rows: [...list.rows, ...page.rows.filter((r) => !have.has(r.run_id))], next_cursor: page.next_cursor };
+}
+
+/**
+ * A filtered list read again, as far as it had been read. Its older pages can't
+ * be kept: a run that stops matching takes its row's other runs with it, and
+ * they may be on any page.
+ */
+export async function readAgain(read: (cursor?: string) => Promise<RunPage>, loaded: () => number): Promise<RunPage> {
+  let list = await read();
+  while (list.next_cursor && list.rows.length < loaded()) {
+    list = withOlder(list, list.next_cursor, await read(list.next_cursor))!;
+  }
+  return list;
 }
 
 /** One row: the newest run for a pull request, and the ones before it. */
@@ -87,6 +102,8 @@ export function groupRuns(runs: RunSummaryRow[], withMain: boolean): RunGroup[] 
   return [...groups.values()];
 }
 
+/** The results the list can be narrowed to. The server finds the matching runs
+ *  (`RunListResult` in deja-store); `has` counts and shows the ones on hand. */
 export const FILTERS = {
   review: { label: "To review", has: (o: Outcome) => o.kind === "review" },
   none: { label: "No result", has: (o: Outcome) => o.kind === "none" },

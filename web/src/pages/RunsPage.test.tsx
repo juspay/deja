@@ -7,8 +7,9 @@ import RunsPage from "./RunsPage";
 import { dayOf, groupRuns, outcomeOf, withNewest, withOlder } from "../lib/runlist";
 import { resultOf } from "../lib/result";
 
+const client = vi.hoisted(() => ({ getQueryData: (): unknown => undefined }));
 const older = vi.hoisted(() => ({ isPending: false, isError: false, mutate: () => {}, reset: () => {} }));
-vi.mock("@tanstack/react-query", () => ({ useQuery: vi.fn(), useQueryClient: () => ({}), useMutation: () => older }));
+vi.mock("@tanstack/react-query", () => ({ useQuery: vi.fn(), useQueryClient: () => client, useMutation: () => older }));
 vi.mock("../lib/systems", () => ({ useSystems: () => ({ all: [{ name: "example-system" }] }) }));
 vi.mock("../components/KillRun", () => ({ KillRun: () => null }));
 
@@ -89,7 +90,22 @@ describe("the runs list", () => {
     const none = render("/runs?show=none");
     expect(rowsIn(none)).toBe(1);
     expect(none).toContain("the pod was lost");
-    expect(render("/runs?show=review")).toContain("Nothing with this result in the ");
+  });
+
+  it("has the server find a result, and says there is none only once nothing is left to read", () => {
+    const asked = () => (vi.mocked(useQuery).mock.calls.at(-1)![0].queryKey as unknown[])[2];
+    loaded([]);
+    expect(render("/runs?show=review")).toContain("No runs with this result.");
+    expect(asked()).toEqual({ system: "", q: "", limit: 50, result: "review", main: false });
+    render("/runs?show=none&baselines=rows&system=example-system");
+    expect(asked()).toMatchObject({ system: "example-system", result: "none", main: true });
+    // A word that is no filter is not sent, and hides nothing.
+    render("/runs?show=anything");
+    expect(asked()).toEqual({ system: "", q: "", limit: 50 });
+    loaded([row], "next-position");
+    expect(render("/runs?show=review")).not.toContain("No runs with this result.");
+    loaded([pr("a", { delta_verdict: "fail" })]);
+    expect(render("/runs?show=review")).toContain("every match");
   });
 
   it("leaves out main's runs that serve a run on the page, and lists them on request", () => {
@@ -129,6 +145,38 @@ describe("one growing list", () => {
     const list = withNewest(page("cxba", "aftera"), fresh);
     expect(ids(list)).toBe("cba");
     expect(list.rows[0].state).toBe("failed");
+  });
+  it("lets go of a run that no longer matches, when the newest page is all there is", () => {
+    expect(ids(withNewest(page("cba"), page("cb")))).toBe("cb");
+    expect(ids(withNewest(page("a"), page("")))).toBe("");
+  });
+  it("reads a filtered list again as far as it was read, so a cleared pull request leaves every page", async () => {
+    const run = (run_id: string, n: number) => {
+      const r = pr(run_id, { delta_verdict: "fail" });
+      return { ...r, params: { ...r.params, github: { repo: "o/r", pr_number: n, head_sha: "abcdef0123456" } } };
+    };
+    // PR 1 had a run on each of the two pages read. A newer run cleared it.
+    const list = { rows: [run("d", 1), run("c", 2), run("b", 1), run("a", 3)], next_cursor: "aftera" };
+    const now: Record<string, unknown> = {
+      "": { rows: [run("c", 2), run("a", 3)], next_cursor: "aftera" },
+      aftera: { rows: [run("9", 4), run("8", 5)], next_cursor: "after8" },
+    };
+    const fetch = vi.fn(async (url: string) => Response.json(now[new URL(url, "https://example.test").searchParams.get("cursor") ?? ""]));
+    vi.stubGlobal("fetch", fetch);
+    vi.spyOn(client, "getQueryData").mockReturnValue(list);
+    const refresh = async (path: string) => {
+      loaded(list.rows);
+      render(path);
+      const { queryFn } = vi.mocked(useQuery).mock.calls.at(-1)![0];
+      return (queryFn as () => Promise<typeof list>)();
+    };
+    const fresh = await refresh("/runs?show=review");
+    expect(ids(fresh)).toBe("ca98");
+    expect(fresh.next_cursor).toBe("after8");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // With no filter, runs only arrive: one page is enough.
+    await refresh("/runs");
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
   it("starts again rather than hide a gap, or when nothing older was read", () => {
     expect(withNewest(page("ba", "aftera"), page("zyx", "afterx"))).toEqual(page("zyx", "afterx"));
