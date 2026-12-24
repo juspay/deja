@@ -44,6 +44,10 @@ use deja_orchestrator::{
 };
 use deja_store::Store;
 use sha2::{Digest, Sha256};
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer, CompressionLevel,
+};
 
 /// The built dashboard SPA (web/dist), embedded at compile time so the
 /// orchestrator stays a single deployable binary. `npm run build` in web/
@@ -436,6 +440,7 @@ fn app_router(state: AppState) -> Router {
         .route("/runs/{run_id}/change-coverage", get(v1_change_coverage))
         .route("/runs/{run_id}/tree", get(v1_tree))
         .route("/runs/{run_id}/delta", get(v1_delta))
+        .route("/runs/{run_id}/delta/calls", get(v1_delta_calls))
         .route(
             "/runs/{run_id}/acknowledgements",
             propose_acknowledgements.get(v1_list_acknowledgements),
@@ -496,7 +501,19 @@ fn app_router(state: AppState) -> Router {
         // (client-side routing). The API is entirely under /api/v1, so the
         // page URL space (/runs/..., /recordings, ...) is the SPA's alone.
         .fallback(get(spa_fallback))
+        .layer(compression())
         .with_state(state)
+}
+
+/// Compresses every response the client accepts it for, at the fastest level:
+/// a run's calls are tens of megabytes of JSON, and the wait is the download.
+/// Images and the dashboard's fonts are compressed already, and an event of
+/// the SSE run stream would sit in the encoder instead of arriving as it
+/// happens, so those pass through.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
 }
 
 async fn shutdown_signal() {
@@ -3280,10 +3297,12 @@ async fn absent_artifact(st: &AppState, id: &str, kind: &str) -> Response {
 /// A JSON-lines artifact, read so every non-blank line becomes a row or a
 /// counted drop. `Ok(None)` is absence; a line that will not parse refuses the
 /// whole artifact, because a truncated stream served as a whole one is
-/// indistinguishable from a complete answer.
+/// indistinguishable from a complete answer. Only the rows `keep` accepts are
+/// held; every line is still checked.
 fn read_jsonl_artifact(
     path: &std::path::Path,
     kind: &str,
+    keep: impl Fn(&serde_json::Value) -> bool,
 ) -> Result<Option<Vec<serde_json::Value>>, String> {
     use std::io::BufRead as _;
     let file = match std::fs::File::open(path) {
@@ -3292,22 +3311,24 @@ fn read_jsonl_artifact(
         Err(e) => return Err(format!("{kind}: {e}")),
     };
     let mut rows = Vec::new();
+    let mut read = 0usize;
     let mut unparseable = 0usize;
     for line in std::io::BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("{kind}: {e}"))?;
         if line.trim().is_empty() {
             continue;
         }
+        read += 1;
         match serde_json::from_str(&line) {
-            Ok(row) => rows.push(row),
+            Ok(row) if keep(&row) => rows.push(row),
+            Ok(_) => {}
             Err(_) => unparseable += 1,
         }
     }
     if unparseable > 0 {
         return Err(format!(
-            "{kind}: {unparseable} of {} lines could not be parsed; refusing to serve a \
-             partial artifact as a whole one",
-            rows.len() + unparseable
+            "{kind}: {unparseable} of {read} lines could not be parsed; refusing to serve a \
+             partial artifact as a whole one"
         ));
     }
     Ok(Some(rows))
@@ -3318,9 +3339,10 @@ async fn serve_jsonl_artifact(
     st: &AppState,
     id: &str,
     kind: &artifact_kinds::RunArtifactKind,
+    keep: impl Fn(&serde_json::Value) -> bool,
 ) -> Response {
     hydrate_run_artifacts(st, id).await;
-    match read_jsonl_artifact(&kind.path(&st.root, id), kind.name) {
+    match read_jsonl_artifact(&kind.path(&st.root, id), kind.name, keep) {
         Ok(Some(rows)) => json_ok(serde_json::Value::Array(rows)),
         Ok(None) => absent_artifact(st, id, kind.name).await,
         Err(e) => error_resp(500, &e),
@@ -3331,7 +3353,7 @@ async fn serve_jsonl_artifact(
 /// observed, classified + located) that backs the interactive diff view, as the
 /// run published it. A published empty ledger is a run that made no calls.
 async fn v1_calls(State(st): State<AppState>, id: RunId) -> Response {
-    serve_jsonl_artifact(&st, &id, &artifact_kinds::CALL_LEDGER).await
+    serve_jsonl_artifact(&st, &id, &artifact_kinds::CALL_LEDGER, |_| true).await
 }
 
 /// `GET /api/v1/runs/{id}/http-diffs` — the kernel's per-request HTTP diffs
@@ -3343,6 +3365,7 @@ async fn v1_http_diffs(State(st): State<AppState>, id: RunId) -> Response {
     match read_jsonl_artifact(
         &artifact_kinds::HTTP_DIFFS.path(&st.root, &id),
         artifact_kinds::HTTP_DIFFS.name,
+        |_| true,
     ) {
         Ok(Some(rows)) => match rows
             .into_iter()
@@ -3619,11 +3642,15 @@ impl Unavailable {
         }
     }
 
-    fn to_json(&self) -> serde_json::Value {
+    fn reason(&self) -> &str {
         let (Unavailable::Pending(why)
         | Unavailable::Refused(why)
         | Unavailable::TapeMismatch(why)) = self;
-        serde_json::json!({ "unavailable": why, "unavailable_kind": self.kind() })
+        why
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "unavailable": self.reason(), "unavailable_kind": self.kind() })
     }
 }
 
@@ -3919,14 +3946,24 @@ async fn v1_delta(
     id: RunId,
     axum::extract::Query(q): axum::extract::Query<DeltaQuery>,
 ) -> Response {
-    let refused = |why: String| json_ok(Unavailable::Refused(why).to_json());
-    let y_params = run_params_for(&st, &id).await;
+    match requested_delta(&st, &id, q.against.as_deref()).await {
+        Ok((_, body)) => json_ok(body),
+        Err(why) => json_ok(why.to_json()),
+    }
+}
+
+/// The delta a request for run `id` asks for, and the baseline it is against.
+async fn requested_delta(
+    st: &AppState,
+    id: &RunId,
+    against: Option<&str>,
+) -> Result<(RunId, serde_json::Value), Unavailable> {
+    let refused = |why: String| Err(Unavailable::Refused(why));
+    let y_params = run_params_for(st, id).await;
     let declared = y_params.as_ref().and_then(|p| p.delta_against.clone());
     // The query names the baseline; without one, the run's own record does,
     // when the pipeline that created it said what to measure it against.
-    let named = q
-        .against
-        .as_deref()
+    let named = against
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(str::to_owned)
@@ -3943,28 +3980,94 @@ async fn v1_delta(
             Err(e) => return refused(format!("against is not a run id: {e}")),
         },
     };
-    if *against == *id {
+    if *against == **id {
         return refused("a run measured against itself has no delta".to_owned());
     }
     // The run's OWN delta — against the baseline it was created with — is
     // cached beside its ledger and its verdict is written to the run row.
     // Any other pairing is computed on the spot and kept nowhere.
-    let result = if declared.as_deref() == Some(&*against) {
-        delta_for_run(&st, &id, &against).await
+    let body = if declared.as_deref() == Some(&*against) {
+        delta_for_run(st, id, &against).await?
     } else {
-        delta_between(&st, &id, &against).await
+        // The run's own delta is overlaid in delta_for_run; a pairing named
+        // by the query is overlaid here, as it is kept nowhere.
+        let mut body = delta_between(st, id, &against).await?;
+        overlay_acknowledgements(st, id, &mut body).await;
+        body
     };
-    match result {
-        Ok(mut body) => {
-            // The run's own delta is overlaid in delta_for_run; a pairing named
-            // by the query is overlaid here, as it is kept nowhere.
-            if declared.as_deref() != Some(&*against) {
-                overlay_acknowledgements(&st, &id, &mut body).await;
-            }
-            json_ok(body)
-        }
-        Err(why) => json_ok(why.to_json()),
-    }
+    Ok((against, body))
+}
+
+#[derive(serde::Deserialize)]
+struct DeltaCallsQuery {
+    against: Option<String>,
+    /// Whose calls: the run's own unless `m`, the baseline's.
+    #[serde(default)]
+    side: DeltaSide,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeltaSide {
+    M,
+    #[default]
+    Y,
+}
+
+/// `GET /api/v1/runs/{id}/delta/calls?against={run}&side={y|m}` — the rows of
+/// one side's `/calls` ledger at the addresses the delta charges to this run,
+/// so a reader of the change need not download every call the run made. A row
+/// is kept for any charged address it COULD be at (span paths are not
+/// compared), so an address that is ambiguous in the whole ledger stays
+/// ambiguous here. Without a delta there is no such list, and 404 says why.
+async fn v1_delta_calls(
+    State(st): State<AppState>,
+    id: RunId,
+    axum::extract::Query(q): axum::extract::Query<DeltaCallsQuery>,
+) -> Response {
+    use divergence::{behaviour_tree::Address, delta::Row};
+
+    let (against, mut body) = match requested_delta(&st, &id, q.against.as_deref()).await {
+        Ok(delta) => delta,
+        Err(why) => return error_resp(404, why.reason()),
+    };
+    let rows: Vec<Row> = match serde_json::from_value(body["rows"].take()) {
+        Ok(rows) => rows,
+        Err(e) => return error_resp(500, &format!("the delta's rows would not decode: {e}")),
+    };
+    let charged: std::collections::HashSet<(&str, &str, &str, Option<u64>)> = rows
+        .iter()
+        .filter(|row| row.bucket.charges_y())
+        .filter_map(|row| match &row.address {
+            Address::Call {
+                correlation,
+                boundary,
+                operation,
+                recorded_event,
+                ..
+            } => Some((
+                correlation.as_str(),
+                boundary.as_str(),
+                operation.as_str(),
+                *recorded_event,
+            )),
+            Address::Status { .. } | Address::Body { .. } => None,
+        })
+        .collect();
+    let run = match q.side {
+        DeltaSide::M => &against,
+        DeltaSide::Y => &id,
+    };
+    serve_jsonl_artifact(&st, run, &artifact_kinds::CALL_LEDGER, |call| {
+        let text = |key: &str| call[key].as_str().unwrap_or_default();
+        charged.contains(&(
+            text("correlation_id"),
+            text("boundary"),
+            text("method_name"),
+            call["source_event_global_sequence"].as_u64(),
+        ))
+    })
+    .await
 }
 
 /// The delta of `y` against `m`: both trees, the three-way, and both sides'
@@ -9219,6 +9322,204 @@ mod tests {
         std::fs::write(&cache, doc.to_string()).unwrap();
         let served = super::delta_for_run(&st, "run-Y", "run-M").await;
         assert_eq!(served.ok(), Some(doc));
+    }
+
+    /// A run `run-Y` measured against `run-M`, with its delta cached, two
+    /// charged calls (one novel), one shared with main, and both ledgers.
+    fn charged_run(dir: &std::path::Path) -> AppState {
+        use divergence::behaviour_tree::CANON_VERSION;
+        let st = test_state(dir);
+        let mut run = pending_run("run-Y");
+        run.status = RunStatus::Completed;
+        run.spec.delta_against = Some("run-M".to_owned());
+        deja_orchestrator::write_json(&st.root.run_path("run-Y"), &run).unwrap();
+        run_in(&st, "run-M", RunStatus::Completed, None);
+
+        let row = |event: Option<u64>, operation: &str, bucket: &str| {
+            let mut row = serde_json::json!({
+                "address": {"kind": "call", "correlation": "c1", "span_path": "a>b", "boundary": "db",
+                            "operation": operation, "occurrence": 0},
+                "bucket": bucket, "m": "tape", "y": {"hash": "h"}, "blocking": true,
+            });
+            if let Some(event) = event {
+                row["address"]["recorded_event"] = serde_json::json!(event);
+            }
+            row
+        };
+        let mut doc = serde_json::json!({
+            "y_run": "run-Y", "m_run": "run-M", "canon_version": CANON_VERSION,
+            "semantic_revision": 1, "http_comparison_mode": "legacy", "verdict": {"pass": false}, "requests": {},
+            "rows": [row(Some(7), "update", "introduced"), row(None, "insert", "introduced_novel"),
+                     row(Some(9), "find", "inherited")],
+        });
+        let report = serde_json::json!({"members": ["rec-a"], "correlations": 1});
+        divergence::tape::record_tape_check(
+            &mut doc,
+            "run-Y",
+            Some(&report),
+            "run-M",
+            Some(&report),
+        )
+        .unwrap();
+        let call = |tag: &str, correlation: &str, event: Option<u64>, operation: &str| {
+            let mut call = serde_json::json!({
+                "correlation_id": correlation, "boundary": "db", "method_name": operation, "tag": tag,
+            });
+            if let Some(event) = event {
+                call["source_event_global_sequence"] = serde_json::json!(event);
+            }
+            format!("{call}\n")
+        };
+        let ledger = st.root.call_ledger_path("run-Y");
+        std::fs::write(
+            &ledger,
+            [
+                call("charged", "c1", Some(7), "update"),
+                call("another request", "c2", Some(7), "update"),
+                call("another event", "c1", Some(8), "update"),
+                call("shared with main", "c1", Some(9), "find"),
+                // Two novel calls at one site: which is charged can't be
+                // told, so both are served and the reader sees it is unclear.
+                call("novel", "c1", None, "insert"),
+                call("novel twin", "c1", None, "insert"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            st.root.call_ledger_path("run-M"),
+            [
+                call("main's", "c1", Some(7), "update"),
+                call("main's other", "c1", Some(8), "update"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(deja_orchestrator::delta_cache_of(&ledger), doc.to_string()).unwrap();
+        st
+    }
+
+    #[tokio::test]
+    async fn only_the_calls_the_delta_charges_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = charged_run(dir.path());
+        for (query, want) in [
+            ("", vec!["charged", "novel", "novel twin"]),
+            (
+                "?against=run-M&side=y",
+                vec!["charged", "novel", "novel twin"],
+            ),
+            ("?against=run-M&side=m", vec!["main's"]),
+        ] {
+            let uri = format!("/api/v1/runs/run-Y/delta/calls{query}");
+            let (status, body) = get_json(st.clone(), uri).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            let tags: Vec<&str> = body
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["tag"].as_str().unwrap())
+                .collect();
+            assert_eq!(tags, want, "{query}");
+        }
+    }
+
+    /// An empty list would read as "this pull request changed no call".
+    #[tokio::test]
+    async fn charged_calls_that_cannot_be_read_are_refused_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = charged_run(dir.path());
+        let refusal = |uri: &'static str| {
+            let st = st.clone();
+            async move {
+                let (status, body) = get_json(st, uri.to_owned()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                error_of(&body).to_owned()
+            }
+        };
+        let no_baseline = refusal("/api/v1/runs/run-M/delta/calls").await;
+        assert!(
+            no_baseline.contains("no baseline run named"),
+            "{no_baseline}"
+        );
+        refusal("/api/v1/runs/run-unknown/delta/calls?against=run-M").await;
+
+        std::fs::remove_file(st.root.call_ledger_path("run-M")).unwrap();
+        let gone = refusal("/api/v1/runs/run-Y/delta/calls?side=m").await;
+        assert!(gone.contains("no call_ledger artifact for run-M"), "{gone}");
+
+        std::fs::write(st.root.call_ledger_path("run-M"), "{}\n{torn").unwrap();
+        let (status, body) =
+            get_json(st.clone(), "/api/v1/runs/run-Y/delta/calls?side=m".into()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(error_of(&body).contains("1 of 2 lines"), "{body}");
+    }
+
+    async fn encoding_of(
+        st: &AppState,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> (Option<String>, Vec<u8>) {
+        let mut req = Request::builder().uri(uri);
+        if let Some(accept) = accept {
+            req = req.header(header::ACCEPT_ENCODING, accept);
+        }
+        let resp = app_router(st.clone())
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let encoding = resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().unwrap().to_owned());
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        (encoding, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn responses_are_compressed_only_when_the_client_accepts_it() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let st = charged_run(dir.path());
+        let calls = "/api/v1/runs/run-Y/calls";
+        let (encoding, plain) = encoding_of(&st, calls, None).await;
+        assert_eq!(encoding, None);
+        assert!(serde_json::from_slice::<serde_json::Value>(&plain).is_ok());
+
+        let (encoding, packed) = encoding_of(&st, calls, Some("gzip, deflate, br")).await;
+        assert_eq!(encoding.as_deref(), Some("gzip"));
+        assert!(packed.len() < plain.len());
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(packed.as_slice())
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        assert_eq!(unpacked, plain);
+        // What a browser offers over https; zstd is the smaller and faster.
+        let (encoding, _) = encoding_of(&st, calls, Some("gzip, deflate, br, zstd")).await;
+        assert_eq!(encoding.as_deref(), Some("zstd"));
+
+        // The dashboard's own page is served by the fallback, not a route.
+        let (encoding, _) = encoding_of(&st, "/", Some("gzip")).await;
+        assert_eq!(encoding.as_deref(), Some("gzip"));
+    }
+
+    /// A compressed event stream would wait in the encoder; a font is
+    /// compressed already.
+    #[tokio::test]
+    async fn event_streams_and_fonts_are_not_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = charged_run(dir.path());
+        let (encoding, body) = encoding_of(&st, "/api/v1/runs/run-Y/stream", Some("gzip")).await;
+        assert_eq!(encoding, None);
+        assert!(String::from_utf8_lossy(&body).contains("event: done"));
+        let font = WebAssets::iter()
+            .find(|name| name.ends_with(".woff2"))
+            .unwrap();
+        let (encoding, _) = encoding_of(&st, &format!("/{font}"), Some("gzip")).await;
+        assert_eq!(encoding, None);
     }
 
     /// A baseline that has not ingested yet has no report: that is a wait,

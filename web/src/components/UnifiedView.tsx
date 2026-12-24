@@ -1098,8 +1098,13 @@ function RowChange({ n }: { n: SpineNode }) {
  *  initial state; a reader who collapsed it would otherwise land on a closed box. */
 export function revealExecution(smooth = false) {
   const el = document.getElementById("execution");
-  if (el instanceof HTMLDetailsElement) el.open = true;
-  el?.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+  const show = () => el?.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+  if (el instanceof HTMLDetailsElement && !el.open) {
+    // Its contents are built once it opens; before that the page can be too short to scroll this far.
+    el.addEventListener("toggle", () => requestAnimationFrame(show), { once: true });
+    el.open = true;
+  }
+  show();
 }
 
 export default function UnifiedView({
