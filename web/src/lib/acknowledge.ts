@@ -112,6 +112,16 @@ export function callAtAddress(address: DeltaAddress, calls: CallRecord[]): CallR
   return address.recorded_event !== undefined || ["novel", "novel_subtree", "environmental", "novel_absorbed"].includes(call.kind) ? call : null;
 }
 
+/** One side's calls at the addresses charged to this PR: a small part of
+ *  `["calls", run]`, kept under its own key so neither is taken for the other. */
+export function useChargedCalls(runId: string, against: string, side: "y" | "m", enabled: boolean) {
+  return useQuery({
+    queryKey: ["charged-calls", runId, against, side],
+    queryFn: () => api.chargedCalls(runId, against, side),
+    enabled: enabled && !!against,
+  });
+}
+
 /** A link to an exact published graph node, or no link if it is unavailable. */
 export function callEvidenceHref(runId: string, address: DeltaAddress, calls: CallRecord[]): string | null {
   const call = callAtAddress(address, calls);

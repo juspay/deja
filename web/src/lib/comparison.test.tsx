@@ -675,7 +675,7 @@ describe("review evidence hierarchy", () => {
 
 describe("opening a finding", () => {
   it("opens the call-graph fold even after the reader collapsed it", () => {
-    class Details { open = false; scrolled = false; scrollIntoView() { this.scrolled = true; } }
+    class Details { open = false; scrolled = false; scrollIntoView() { this.scrolled = true; } addEventListener() {} }
     const fold = new Details();
     vi.stubGlobal("HTMLDetailsElement", Details);
     vi.stubGlobal("document", { getElementById: (id: string) => (id === "execution" ? fold : null) });

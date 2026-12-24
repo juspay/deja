@@ -2,9 +2,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Delta, DeltaRow, DeltaResponse } from "../lib/api";
+import type { Delta, DeltaRow, DeltaResponse, RunRow } from "../lib/api";
 import { AlreadyOnMain, WhatChanged } from "../components/PrReport";
-import ReportPage from "./ReportPage";
+import ReportPage, { AllFindings } from "./ReportPage";
 
 // What the page leads with, in the states where the comparison with main and
 // the run's own result could disagree, and where a read failed or is still
@@ -52,8 +52,10 @@ function client(seed: Record<string, unknown>, failed: string[] = []) {
 }
 const wrap = (qc: QueryClient, el: React.ReactNode) => renderToStaticMarkup(<QueryClientProvider client={qc}><MemoryRouter>{el}</MemoryRouter></QueryClientProvider>);
 function page(state: string, verdict = judged, d?: DeltaResponse, failed: string[] = [], more: Record<string, unknown> = {}) {
-  const qc = client({ "run|pr": run(state, verdict), ...(d ? { "delta|pr|main": d } : {}), ...more }, failed);
-  return renderToStaticMarkup(<QueryClientProvider client={qc}><MemoryRouter initialEntries={["/r/pr"]}><Routes><Route path="/r/:runId" element={<ReportPage />} /></Routes></MemoryRouter></QueryClientProvider>);
+  return visit(client({ "run|pr": run(state, verdict), ...(d ? { "delta|pr|main": d } : {}), ...more }, failed));
+}
+function visit(qc: QueryClient, url = "/r/pr") {
+  return renderToStaticMarkup(<QueryClientProvider client={qc}><MemoryRouter initialEntries={[url]}><Routes><Route path="/r/:runId" element={<ReportPage />} /></Routes></MemoryRouter></QueryClientProvider>);
 }
 const refused = { unavailable: "main never published its ledger", unavailable_kind: "refused" } as DeltaResponse;
 const pending = { unavailable: "main is still being scored", unavailable_kind: "pending" } as DeltaResponse;
@@ -113,5 +115,45 @@ describe("what already differs on main", () => {
   it("counts a request that this PR also changes, and shows nothing when nothing is shared", () => {
     expect(show(delta([row("a"), row("a", inherited), row("b", inherited)], false))).toContain("2 of 10 requests");
     expect(show(delta([row("a", { bucket: "changed", m: { hash: "x" } })], false))).toBe("");
+  });
+});
+
+describe("what the page downloads", () => {
+  // Nothing is fetched outside a browser, but every read a page mounts is in
+  // the cache with whether it was allowed to run.
+  const asked = (qc: QueryClient) =>
+    qc.getQueryCache().getAll().filter((q) => (q.options as { enabled?: boolean }).enabled !== false && q.state.data === undefined).map((q) => q.queryKey.join("|"));
+  const reads = (d: DeltaResponse | undefined, url?: string, against: string | null = "main") => {
+    const qc = client({ "run|pr": run("completed", judged, against), ...(d ? { "delta|pr|main": d } : {}) });
+    visit(qc, url);
+    return asked(qc).filter((k) => /^(calls|charged-calls|graph)\|/.test(k));
+  };
+  const movedOnMain = row("a", { bucket: "changed", m: { hash: "x" } });
+
+  it("reads only the calls charged to the PR, and main's only when main moved one too", () => {
+    expect(reads(delta([row("a")], false))).toEqual(["charged-calls|pr|main|y"]);
+    expect(reads(delta([movedOnMain], false))).toEqual(["charged-calls|pr|main|y", "charged-calls|pr|main|m"]);
+  });
+  it("reads no calls when the PR is charged with none, or has no comparison yet", () => {
+    expect(reads(delta())).toEqual([]);
+    expect(reads(delta([row("b", inherited), row("c", { bucket: "resolved", m: { hash: "x" }, y: "tape", blocking: false })]))).toEqual([]);
+    expect(reads(undefined)).toEqual([]);
+    expect(reads(pending)).toEqual([]);
+    expect(reads(refused)).toEqual([]);
+  });
+  it("reads every call when the execution view is open: by a link into it, or on a run with no baseline", () => {
+    expect(reads(delta([row("a")], false), "/r/pr?case=a")).toEqual(expect.arrayContaining(["calls|pr", "graph|pr"]));
+    expect(reads(undefined, undefined, null)).toEqual(expect.arrayContaining(["calls|pr", "graph|pr"]));
+  });
+  it("does not take the charged calls for the whole list", () => {
+    const show = (seed: Record<string, unknown>) => {
+      const qc = client(seed);
+      const html = wrap(qc, <AllFindings run={run("completed", judged) as unknown as RunRow} eager={false} onOpen={() => {}} />);
+      return { html, asked: asked(qc) };
+    };
+    const unread = show({ "charged-calls|pr|main|y": [], "httpdiffs|pr": [] });
+    expect(unread.asked).toEqual([]);
+    expect(unread.html).toContain('<span class="note">before main is taken into account</span>');
+    expect(show({ "calls|pr": [], "httpdiffs|pr": [] }).html).toContain("0 findings, before main");
   });
 });
