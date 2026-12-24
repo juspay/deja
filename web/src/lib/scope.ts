@@ -68,13 +68,6 @@ export function reposOf(runs: RunSummaryRow[], defaultSystem?: string): Map<stri
   return out;
 }
 
-/** What the candidate is, in the creator's words, for the list's PR column. */
-export function changeOf(run: RunSummaryRow): string | null {
-  const p = runParams(run);
-  if (p?.label) return p.label;
-  return p?.github?.pr_number ? `PR #${p.github.pr_number}` : null;
-}
-
 type Link = { label: string; href: string };
 
 /**

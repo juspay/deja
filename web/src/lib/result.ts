@@ -33,15 +33,6 @@ export type ResultState =
   /** Scored: the candidate reproduced the recording. The ONLY green state. */
   | "REPRODUCED";
 
-/** Every state, in the order a filter dropdown should list them. */
-export const RESULT_STATES: ResultState[] = [
-  "REPRODUCED",
-  "DIVERGED",
-  "INCONCLUSIVE",
-  "NO_VERDICT",
-  "RUNNING",
-];
-
 export type ResultTone = "neutral" | "warn" | "bad" | "good";
 
 export type RunResult = {
