@@ -64,6 +64,19 @@ export function withOlder(list: RunPage | undefined, cursor: string, page: RunPa
   return { rows: [...list.rows, ...page.rows.filter((r) => !have.has(r.run_id))], next_cursor: page.next_cursor };
 }
 
+/**
+ * A filtered list read again, as far as it had been read. Its older pages can't
+ * be kept: a run that stops matching takes its row's other runs with it, and
+ * they may be on any page.
+ */
+export async function readAgain(read: (cursor?: string) => Promise<RunPage>, loaded: () => number): Promise<RunPage> {
+  let list = await read();
+  while (list.next_cursor && list.rows.length < loaded()) {
+    list = withOlder(list, list.next_cursor, await read(list.next_cursor))!;
+  }
+  return list;
+}
+
 /** One row: the newest run for a pull request, and the ones before it. */
 export type RunGroup = { key: string; head: RunSummaryRow; earlier: RunSummaryRow[] };
 

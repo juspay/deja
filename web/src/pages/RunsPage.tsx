@@ -9,7 +9,7 @@ import { KillRun } from "../components/KillRun";
 import { useSystems } from "../lib/systems";
 import { MERGE_QUEUE, githubLinksOf } from "../lib/scope";
 import { titleOf } from "../lib/prReport";
-import { FILTERS, dayOf, groupRuns, outcomeOf, withNewest, withOlder, type RunGroup } from "../lib/runlist";
+import { FILTERS, dayOf, groupRuns, outcomeOf, readAgain, withNewest, withOlder, type RunGroup } from "../lib/runlist";
 
 function ago(iso: string): string {
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -116,12 +116,15 @@ export default function RunsPage() {
   const query = { system: scope, q: search, limit: 50, ...(filter && { result: show, main: withMain }) };
   const queryKey = ["runs", "list", query];
   const qc = useQueryClient();
-  // One growing list. The refresh reads only the newest page and joins it on.
+  // One growing list. The refresh reads only the newest page and joins it on,
+  // unless a filter is on: then runs can leave it anywhere.
   const runs = useQuery({
     queryKey,
     queryFn: async () => {
+      const list = () => qc.getQueryData<RunPage>(queryKey);
+      if (filter) return readAgain((cursor) => api.runsPage({ ...query, cursor }), () => list()?.rows.length ?? 0);
       const newest = await api.runsPage(query);
-      return withNewest(qc.getQueryData<RunPage>(queryKey), newest);
+      return withNewest(list(), newest);
     },
     enabled: q === search,
     refetchInterval: 5000,

@@ -7,8 +7,9 @@ import RunsPage from "./RunsPage";
 import { dayOf, groupRuns, outcomeOf, withNewest, withOlder } from "../lib/runlist";
 import { resultOf } from "../lib/result";
 
+const client = vi.hoisted(() => ({ getQueryData: (): unknown => undefined }));
 const older = vi.hoisted(() => ({ isPending: false, isError: false, mutate: () => {}, reset: () => {} }));
-vi.mock("@tanstack/react-query", () => ({ useQuery: vi.fn(), useQueryClient: () => ({}), useMutation: () => older }));
+vi.mock("@tanstack/react-query", () => ({ useQuery: vi.fn(), useQueryClient: () => client, useMutation: () => older }));
 vi.mock("../lib/systems", () => ({ useSystems: () => ({ all: [{ name: "example-system" }] }) }));
 vi.mock("../components/KillRun", () => ({ KillRun: () => null }));
 
@@ -148,6 +149,34 @@ describe("one growing list", () => {
   it("lets go of a run that no longer matches, when the newest page is all there is", () => {
     expect(ids(withNewest(page("cba"), page("cb")))).toBe("cb");
     expect(ids(withNewest(page("a"), page("")))).toBe("");
+  });
+  it("reads a filtered list again as far as it was read, so a cleared pull request leaves every page", async () => {
+    const run = (run_id: string, n: number) => {
+      const r = pr(run_id, { delta_verdict: "fail" });
+      return { ...r, params: { ...r.params, github: { repo: "o/r", pr_number: n, head_sha: "abcdef0123456" } } };
+    };
+    // PR 1 had a run on each of the two pages read. A newer run cleared it.
+    const list = { rows: [run("d", 1), run("c", 2), run("b", 1), run("a", 3)], next_cursor: "aftera" };
+    const now: Record<string, unknown> = {
+      "": { rows: [run("c", 2), run("a", 3)], next_cursor: "aftera" },
+      aftera: { rows: [run("9", 4), run("8", 5)], next_cursor: "after8" },
+    };
+    const fetch = vi.fn(async (url: string) => Response.json(now[new URL(url, "https://example.test").searchParams.get("cursor") ?? ""]));
+    vi.stubGlobal("fetch", fetch);
+    vi.spyOn(client, "getQueryData").mockReturnValue(list);
+    const refresh = async (path: string) => {
+      loaded(list.rows);
+      render(path);
+      const { queryFn } = vi.mocked(useQuery).mock.calls.at(-1)![0];
+      return (queryFn as () => Promise<typeof list>)();
+    };
+    const fresh = await refresh("/runs?show=review");
+    expect(ids(fresh)).toBe("ca98");
+    expect(fresh.next_cursor).toBe("after8");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // With no filter, runs only arrive: one page is enough.
+    await refresh("/runs");
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
   it("starts again rather than hide a gap, or when nothing older was read", () => {
     expect(withNewest(page("ba", "aftera"), page("zyx", "afterx"))).toEqual(page("zyx", "afterx"));

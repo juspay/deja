@@ -203,10 +203,9 @@ pub struct RunListFilter {
     pub with_main: bool,
 }
 
-/// Every run, with the list it belongs on and whether any run is measured
-/// against it. `$1` is the deployment's default system.
+/// Every run, with the list it belongs on. `$1` is the deployment's default
+/// system.
 const LISTED_RUNS: &str = "SELECT r.*,
-            COALESCE(d.has_queue OR d.has_pr, false) AS has_dependents,
             CASE WHEN starts_with(COALESCE(r.params ->> 'label', ''), 'MQ · ')
                 OR (COALESCE(d.has_queue, false) AND NOT COALESCE(d.has_pr, false))
             THEN 'merge-queue'
@@ -273,14 +272,16 @@ fn row_result(run: &str) -> String {
 
 /// Whether the list row `run` is part of has the result `$7`. One of main's
 /// runs comes only beside a run it is named by, unless the list shows main's
-/// runs or nothing names it: otherwise main's own failures would fill the list.
+/// runs or nothing on it names this one (`bool_or` of no rows is NULL):
+/// otherwise main's own failures would fill the list.
 fn has_result(run: &str, with_main: bool) -> String {
     format!(
         "CASE WHEN {run}.params ->> 'purpose' = 'baseline' THEN
-                {own} = $7 AND ({with_main} OR NOT {run}.has_dependents OR EXISTS (
-                    SELECT 1 FROM ({LISTED_RUNS}) named_by
+                {own} = $7 AND ({with_main} OR COALESCE((
+                    SELECT bool_or({named_by} IS NOT DISTINCT FROM $7)
+                    FROM ({LISTED_RUNS}) named_by
                     WHERE named_by.params ->> 'delta_against' = {run}.run_id
-                      AND {listed} AND {named_by} = $7))
+                      AND {listed}), true))
               ELSE {row} = $7 END",
         own = own_result(run),
         listed = on_list("named_by"),
@@ -3181,6 +3182,7 @@ mod tests {
             }
             if name.starts_with("main") {
                 params["purpose"] = serde_json::json!("baseline");
+                params["label"] = serde_json::json!(format!("build of {name}"));
             }
             sqlx::query(
                 "INSERT INTO replay_runs
@@ -3271,6 +3273,11 @@ mod tests {
             page(Review, false, &system, id("fixed-old")).await,
             ids(&["fixed-old"]),
             "a search that finds only the older run shows that run's own result"
+        );
+        assert_eq!(
+            page(NoResult, false, &system, "build of main-replaced".into()).await,
+            ids(&["main-replaced"]),
+            "a search that finds main's run but not the run naming it lists main's run"
         );
 
         // Pages hold matches only, and together hold every one of them once.
